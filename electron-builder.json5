@@ -1,0 +1,40 @@
+// @see - https://www.electron.build/configuration/configuration
+{
+  "$schema": "https://raw.githubusercontent.com/electron-userland/electron-builder/master/packages/app-builder-lib/scheme.json",
+  "appId": "com.penijoy.collector",
+  "asar": true,
+  "productName": "Penijoy Collector",
+  "directories": {
+    "output": "../release/${version}"
+  },
+  "files": [
+    "dist",
+    "dist-electron",
+    "node_modules/ffmpeg-static/**",
+    "node_modules/@ffprobe-installer/**"
+  ],
+  "asarUnpack": [
+    "node_modules/ffmpeg-static/**",
+    "node_modules/@ffprobe-installer/**"
+  ],
+  "protocols": [
+    {
+      "name": "Penijoy Collector",
+      "schemes": ["penijoycollector"]
+    }
+  ],
+  "win": {
+    "icon": "public/icon.png",
+    // winCodeSign 아카이브의 darwin symlink 추출 실패 회피 (미서명 portable)
+    "signAndEditExecutable": false,
+    "target": [
+      {
+        "target": "portable",
+        "arch": [
+          "x64"
+        ]
+      }
+    ],
+    "artifactName": "PenijoyCollector-${version}.${ext}"
+  }
+}
