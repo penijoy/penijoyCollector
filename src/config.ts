@@ -3,7 +3,7 @@
 // Shared by the renderer (src/main.ts) and the Electron main process.
 
 /** App version — synced from package.json version by `npm run build` */
-export const APP_VERSION = '0.3.4'
+export const APP_VERSION = '0.4.0'
 
 /** Server base URL (development: 192.168.0.104 / production: penijoy.com) */
 export const BASE_URL = import.meta.env.DEV ? 'http://192.168.0.104' : 'https://penijoy.com'
@@ -44,6 +44,9 @@ export const SCENE_TIMELINE_THUMB_MAX_WIDTH = 160
 
 /** Startup quick-scan interval (ms). Skip the startup quick scan if the last scan (full or quick) is newer than this. */
 export const QUICK_SCAN_STARTUP_INTERVAL_MS = 60 * 60 * 6000
+
+/** Interval (ms) for re-registering this collector's LAN address with the server so LAN players (Quest) can find it. Server cache TTL is 5 minutes. */
+export const COLLECTOR_LAN_HEARTBEAT_MS = 2 * 60 * 1000
 
 /** Server ob_flush progress-stream separator (matches progressSeparator in config/setup.php) */
 export const PROGRESS_SEPARATOR = '<--|.*.|-->'

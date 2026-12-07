@@ -1,20 +1,20 @@
-import { app, BrowserWindow, ipcMain, session, Menu, shell, dialog, Tray, nativeImage, protocol } from 'electron'
+import { app, BrowserWindow, ipcMain, session, Menu, shell, dialog, Tray, nativeImage, protocol, screen } from 'electron'
 
 // Avoid GPU cache errors (error code 0x5)
 app.commandLine.appendSwitch('disable-gpu-shader-disk-cache')
 // Suppress the DevTools CDP Autofill.enable unsupported error (Electron 30 vs DevTools version mismatch)
 app.commandLine.appendSwitch('disable-features', 'PasswordManagerRedesign,AutofillServerCommunication,Autofill')
 import { loginWithBrowserWindow } from './services/auth'
-import { checkAuthStatus, apiFetch, COLLECTOR_UA, BASE_URL, setAuthFailureHandler, notifyAuthFailure, isAuthFailureResponse, resetAuthFailureState, fetchMovieView, searchActorsAutocomplete, fetchCategorySceneTree, fetchCategoryScenePath, searchCategoryScene, registerScene, fetchMyScenes, deleteMyScene } from './services/api'
+import { checkAuthStatus, apiFetch, COLLECTOR_UA, BASE_URL, setAuthFailureHandler, notifyAuthFailure, isAuthFailureResponse, resetAuthFailureState, fetchMovieView, searchActorsAutocomplete, fetchCategorySceneTree, fetchCategoryScenePath, searchCategoryScene, registerScene, fetchMyScenes, deleteMyScene, fetchMarkerNav } from './services/api'
 import { APP_VERSION, SCENE_AI_FRAMES_MAX, SCENE_TIMELINE_THUMB_MAX_WIDTH, SYNC_CHUNK, QUICK_SCAN_STARTUP_INTERVAL_MS } from '../src/config'
 import { runScanInBackground, runStartupDiffScanInBackground, runQuickScanInBackground } from './services/scanner'
-import { initDb, getLibraryPage, getLibraryCount, getLibraryStatusCounts, searchLibrary, deleteLibraryByRoot, deleteLibraryByPath, getMvIdForDeactivation, getPendingMvIds, getStaleNoResultMvIds, batchSetMovieActive, getLibraryItemsByMvIds, syncFromServerLibrary, getScanDoneMvIdsToDeactivate, getDb, getLibraryItemById, getLibraryItemByPath, getSceneEditorState, saveSceneEditorState } from './db'
+import { initDb, getLibraryPage, getLibraryCount, getLibraryStatusCounts, searchLibrary, deleteLibraryByRoot, deleteLibraryByPath, getMvIdForDeactivation, getPendingMvIds, getStaleNoResultMvIds, batchSetMovieActive, getLibraryItemsByMvIds, syncFromServerLibrary, getScanDoneMvIdsToDeactivate, getDb, getLibraryItemById, getLibraryItemByPath, getSceneEditorState, saveSceneEditorState, rememberLibraryDuration, replaceLibraryFile } from './db'
 import { startWatcher, stopWatcher, updateWatcherPaths } from './services/watcher'
-import { startLocalServer, stopLocalServer, notifySceneRegistered, notifySceneDeleted } from './services/localServer'
-import { configureSceneEditor, applyFormCategoriesToOpenMarker, clearOpenMarkerContext, closeMarkerCategoryWindow, getMarkerCategoryLibraryId, getSceneMediaInfo, isMarkerCategoryWindowOpen, openMarkerCategoryWindow, openMarkerPerformerWindow, openSceneEditor, refreshOpenMarkerCast, setMarkerCategoryUrlIdx, syncOpenMarkerContext, updateMarkerCategoryPlayhead } from './services/sceneEditor'
+import { startLocalServer, stopLocalServer, notifySceneRegistered, notifySceneDeleted, registerCollectorLan } from './services/localServer'
+import { type NavFilter, configureSceneEditor, applyFormCategoriesToOpenMarker, clearOpenMarkerContext, closeMarkerCategoryWindow, getMarkerCategoryLibraryId, getSceneMediaInfo, isMarkerCategoryWindowOpen, openMarkerCategoryWindow, openMarkerNavPicker, openMarkerPerformerWindow, openSceneEditor, refreshOpenMarkerCast, swapSceneEditorFile, setMarkerCategoryUrlIdx, syncOpenMarkerContext, updateMarkerCategoryPlayhead } from './services/sceneEditor'
 import { closeMpv, grabMpvFrame, openMpv, openMpvPreview, pauseMpv, playMpv, seekMpv, setMpvShown, setMpvVolume, stopMpvPreview, updateMpvBounds, type MpvBounds } from './services/mpvPlayer'
-import { configureMarkerSync, loadEditorMarkers, addServerMarker, removeServerMarkers, purgeFileMarkers, cancelMarkerSync } from './services/markerSync'
-import { configureMediaProxy, prepareProxy, getProxyPath, cancelProxy, deleteProxyCache, isFfmpegAvailable, type ProxyProgress } from './services/mediaProxy'
+import { configureMarkerSync, loadEditorMarkers, addServerMarker, removeServerMarkers, purgeFileMarkers, cancelMarkerSync, moveFileMarkers } from './services/markerSync'
+import { configureMediaProxy, prepareProxy, getProxyPath, deleteProxyCache, isFfmpegAvailable, listProxyQueue, onProxyQueueChange, cancelProxyJob, retryProxyJob, removeProxyJobs, setOriginalReplacer, type OriginalReplacer, type ProxyProgress } from './services/mediaProxy'
 import { captureSceneFrame, captureSceneEndFrame, captureSceneFrames, isSceneCaptureAvailable, type SceneCaptureProgress } from './services/sceneCapture'
 import { encodeSceneClip, isSceneExportAvailable, type SceneEncodeProgress } from './services/sceneExport'
 import { unlinkMediaFile } from './services/unlinkFile'
@@ -95,9 +95,31 @@ if (app.isPackaged) {
   app.setAsDefaultProtocolClient(PROTOCOL, process.execPath, [path.resolve(process.argv[1])])
 }
 
-// Single-instance lock — prevent a second process in production
-if (!app.requestSingleInstanceLock()) {
-  app.quit()
+// Single-instance lock. A normal second launch replaces the running process
+// (so a new build or a fresh start wins). A penijoycollector:// launch only
+// notifies the running instance and then exits.
+// The loser cannot take the lock later, so it relaunches until the previous
+// process has exited and released the lock. The attempt cap stops a loop if
+// that process never quits.
+const protocolLaunch = process.argv.some((arg) => arg.startsWith(`${PROTOCOL}://`))
+const gotTheLock = app.requestSingleInstanceLock({ replace: !protocolLaunch })
+if (!gotTheLock) {
+  if (protocolLaunch) {
+    app.quit()
+  } else {
+    const prev = process.argv.find((arg) => arg.startsWith('--pj-replace='))
+    const attempt = prev ? Number.parseInt(prev.slice('--pj-replace='.length), 10) : 0
+    if (!Number.isFinite(attempt) || attempt >= 25) {
+      app.exit(1)
+    } else {
+      setTimeout(() => {
+        const args = process.argv.slice(1).filter((arg) => !arg.startsWith('--pj-replace='))
+        args.push(`--pj-replace=${attempt + 1}`)
+        app.relaunch({ args })
+        app.exit(0)
+      }, 350)
+    }
+  }
 }
 
 let win: BrowserWindow | null
@@ -105,6 +127,7 @@ let tray: Tray | null = null
 let isSyncing     = false
 let isScanRunning = false
 let forceQuit     = false
+let replaceQuitStarted = false
 
 const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000
 let lastClosedPath = '' // set after the userData path is known
@@ -164,6 +187,38 @@ function getProxyCacheDir(settings: Record<string, unknown>): string {
     : path.join(app.getPath('userData'), 'scene-cache')
 }
 
+function getReplaceOriginal(settings: Record<string, unknown>): boolean {
+  return settings.replaceOriginalAfterEncode === true
+}
+
+// Quest encode finished next to the source: send the original to the Recycle Bin and keep the same library row.
+// The folder watcher polls 2s after a change, so the row already points at the new path when it looks.
+const replaceOriginalFile: OriginalReplacer = async (id, srcPath, encodedPath, durationSec) => {
+  const before = getLibraryItemById(id)
+  if (!before || before.file_path !== srcPath) throw new Error('Library file changed during encoding')
+  const finalPath = path.join(path.dirname(srcPath), path.parse(srcPath).name + '.mp4')
+  if (finalPath.toLowerCase() !== srcPath.toLowerCase() && fs.existsSync(finalPath)) {
+    throw new Error(`File already exists: ${finalPath}`)
+  }
+  await shell.trashItem(srcPath)
+  await fs.promises.rename(encodedPath, finalPath)
+  const fileSize = (await fs.promises.stat(finalPath)).size
+  replaceLibraryFile(id, finalPath, fileSize, durationSec)
+  void moveFileMarkers(before, fileSize, durationSec).catch((err) => {
+    console.error('[replaceOriginal] marker move failed:', finalPath, err)
+  })
+  if (win && !win.isDestroyed()) {
+    win.webContents.send('library-file-replaced', {
+      id,
+      file_path: finalPath,
+      file_name: path.basename(finalPath),
+      file_size: fileSize,
+      duration_sec: durationSec,
+    })
+  }
+  return finalPath
+}
+
 type PlayerMode = 'penijoy' | 'system'
 
 function getPlayerMode(settings: Record<string, unknown>): PlayerMode {
@@ -179,14 +234,57 @@ function getPlayerVolume(settings: Record<string, unknown>): { volume: number; m
 }
 
 /** Play a library item with the configured player. When startSec is set, always use Penijoy Player regardless of settings (the system player cannot seek to a start time) */
-async function playLibraryItem(id: number, startSec?: number, endSec?: number): Promise<{ ok: boolean; error?: string }> {
+async function playLibraryItem(id: number, startSec?: number, endSec?: number, navMrNo?: number): Promise<{ ok: boolean; error?: string }> {
   const row = getLibraryItemById(id)
   if (!row) return { ok: false, error: 'File not found' }
   if (startSec === undefined && getPlayerMode(readSettings()) === 'system') {
     const errMsg = await shell.openPath(row.file_path)
     return errMsg ? { ok: false, error: errMsg } : { ok: true }
   }
-  return openSceneEditor(id, penijoySession, { playOnly: true, startSec, endSec })
+  return openSceneEditor(id, penijoySession, { playOnly: true, startSec, endSec, navMrNo })
+}
+
+/** Member markers with a local file (matched by mv_no + file size) */
+async function loadLocalNavMarkers() {
+  const r = await fetchMarkerNav(penijoySession)
+  if (!r.ok) return { ok: false as const, error: r.error }
+  const files = getDb()
+    .prepare(`SELECT id, mv_no, file_size FROM library WHERE mv_no > 0 AND file_size > 0 ORDER BY id`)
+    .all() as { id: number; mv_no: number; file_size: number }[]
+  const fileByKey = new Map<string, number>()
+  for (const f of files) {
+    const key = `${f.mv_no}:${f.file_size}`
+    if (!fileByKey.has(key)) fileByKey.set(key, f.id)
+  }
+  const markers = r.markers.flatMap((m) => {
+    const fileId = fileByKey.get(`${m.mv_no}:${m.src_file_size_bytes}`)
+    return fileId ? [{ ...m, file_id: fileId }] : []
+  })
+  return { ok: true as const, markers, actresses: r.actresses, categories: r.categories }
+}
+
+/** Web MY MARKER "PLAY MARKERS": open the player on a matching local marker with these navigation filters */
+async function playNavMarkers(filter: NavFilter): Promise<{ ok: boolean; error?: string }> {
+  const r = await loadLocalNavMarkers()
+  if (!r.ok) return { ok: false, error: r.error }
+  const pool = r.markers.filter((m) => {
+    if (filter.actresses.length && !m.actresses.some((a) => filter.actresses.includes(a))) return false
+    if (!filter.categories.length) return true
+    return filter.categoryOp === 'and'
+      ? filter.categories.every((c) => m.categories.includes(c))
+      : filter.categories.some((c) => m.categories.includes(c))
+  })
+  if (!pool.length) return { ok: false, error: 'No markers match in your local library' }
+  // 에디터의 첫 후보와 같은 규칙: 무작위 파일, 그 파일의 가장 이른 마커
+  const fileIds = [...new Set(pool.map((m) => m.file_id))]
+  const fileId = fileIds[Math.floor(Math.random() * fileIds.length)]!
+  const first = pool.filter((m) => m.file_id === fileId).sort((a, b) => a.mr_time_ms - b.mr_time_ms)[0]!
+  return openSceneEditor(fileId, penijoySession, {
+    playOnly: true,
+    startSec: first.mr_time_ms / 1000,
+    navMrNo: first.mr_no,
+    navFilter: filter,
+  })
 }
 // Async init flag (pendingSyncForce: force value waiting for sync)
 let pendingSyncForce: boolean | null = null
@@ -374,6 +472,10 @@ function buildAppMenu(): Menu {
           label: 'Quick Scan',
           click: () => win?.webContents.send('menu-action', 'quickscan'),
         },
+        {
+          label: 'Conversion Queue',
+          click: () => win?.webContents.send('menu-action', 'queue'),
+        },
       ],
     },
     {
@@ -495,10 +597,20 @@ function createWindow() {
   }
 }
 
-app.on('second-instance', (_event, argv) => {
-  ensureWindow()
+app.on('second-instance', (_event, argv, _workingDirectory, additionalData) => {
+  const replace = !!additionalData && typeof additionalData === 'object' && (additionalData as { replace?: boolean }).replace === true
   const protocolUrl = argv.find(a => a.startsWith(`${PROTOCOL}://`))
-  if (protocolUrl) handleProtocolUrl(protocolUrl)
+  if (!replace) {
+    ensureWindow()
+    if (protocolUrl) handleProtocolUrl(protocolUrl)
+    return
+  }
+  if (replaceQuitStarted) return
+  replaceQuitStarted = true
+  forceQuit = true
+  app.quit()
+  // beforeunload or the tray close path can stall quit; release the lock by exiting
+  setTimeout(() => app.exit(0), 3000)
 })
 
 app.on('window-all-closed', () => {
@@ -519,6 +631,8 @@ app.on('activate', () => {
 })
 
 app.whenReady().then(() => {
+  if (!gotTheLock) return
+
   // Hide the app menu (a custom menu is used)
   Menu.setApplicationMenu(null)
 
@@ -528,6 +642,8 @@ app.whenReady().then(() => {
     () => win,
     mvIds => deactivateMvIds(mvIds),
     playLibraryItem,
+    playNavMarkers,
+    loadLocalNavMarkers,
   )
 
   const userData = app.getPath('userData')
@@ -538,6 +654,7 @@ app.whenReady().then(() => {
 
   // Initialize the media proxy (ffmpeg) cache path
   configureMediaProxy(getProxyCacheDir(readSettings()))
+  setOriginalReplacer(getReplaceOriginal(readSettings()) ? replaceOriginalFile : null)
 
   // media://library/<id> — serves the file for the scene editor <video>.
   // Streams the file chosen by prepareProxy (original or proxy MP4) with Range support.
@@ -557,7 +674,7 @@ app.whenReady().then(() => {
       const id = parseInt(idStr, 10)
       if (!Number.isFinite(id)) return new Response('Bad Request', { status: 400 })
 
-      const filePath = getProxyPath(id)
+      const filePath = getProxyPath(id, url.searchParams.has('lan'))
       if (!filePath) return new Response('Proxy not ready', { status: 409 })
 
       let stat: fs.Stats
@@ -672,7 +789,10 @@ app.whenReady().then(() => {
         { email: credentials.email, password: credentials.password },
         penijoySession
       )
-      if (result.ok) resetAuthFailureState()
+      if (result.ok) {
+        resetAuthFailureState()
+        registerCollectorLan(penijoySession)
+      }
       return result
     }
   )
@@ -775,6 +895,18 @@ app.whenReady().then(() => {
     o.proxyCacheDir = typeof dir === 'string' ? dir : ''
     writeSettings(o)
     configureMediaProxy(getProxyCacheDir(o))
+    return { ok: true }
+  })
+
+  ipcMain.handle('penijoy-get-replace-original', () => {
+    return { enabled: getReplaceOriginal(readSettings()) }
+  })
+
+  ipcMain.handle('penijoy-set-replace-original', (_e, enabled: boolean) => {
+    const o = readSettings()
+    o.replaceOriginalAfterEncode = enabled === true
+    writeSettings(o)
+    setOriginalReplacer(o.replaceOriginalAfterEncode ? replaceOriginalFile : null)
     return { ok: true }
   })
 
@@ -1071,11 +1203,27 @@ app.whenReady().then(() => {
     }
   })
 
-  ipcMain.handle('penijoy-cancel-scene-proxy', (_e, rawId: number | string) => {
-    const id = typeof rawId === 'number' ? rawId : parseInt(String(rawId), 10)
-    if (!Number.isFinite(id)) return { ok: false }
-    cancelProxy(id)
-    return { ok: true }
+  // Conversion queue: ffmpeg progress ticks are frequent, so send the latest list at most every 250ms
+  let queueSendTimer: ReturnType<typeof setTimeout> | null = null
+  onProxyQueueChange(() => {
+    if (queueSendTimer) return
+    queueSendTimer = setTimeout(() => {
+      queueSendTimer = null
+      if (win && !win.isDestroyed()) win.webContents.send('proxy-queue-update', listProxyQueue())
+    }, 250)
+  })
+  ipcMain.handle('penijoy-proxy-queue-list', () => listProxyQueue())
+  ipcMain.handle('penijoy-proxy-queue-cancel', (_e, key: string) => cancelProxyJob(String(key)))
+  ipcMain.handle('penijoy-proxy-queue-retry', (_e, key: string) => retryProxyJob(String(key)))
+  ipcMain.handle('penijoy-proxy-queue-remove', (_e, key?: string) => removeProxyJobs(key === undefined ? undefined : String(key)))
+
+  ipcMain.handle('penijoy-library-remember-duration', (_e, raw: { id?: number; durationSec?: number }) => {
+    const id = Number(raw?.id)
+    const sec = Math.floor(Number(raw?.durationSec))
+    if (rememberLibraryDuration(id, sec) && win && !win.isDestroyed()) {
+      win.webContents.send('library-duration-updated', { id, duration_sec: sec })
+    }
+    return { ok: Number.isFinite(id) && id > 0 && Number.isFinite(sec) && sec > 0 }
   })
 
   ipcMain.handle('penijoy-scene-editor-state-load', async (_e, rawLibraryId: number | string) => {
@@ -1090,6 +1238,28 @@ app.whenReady().then(() => {
       state: { ...cut, markers: loaded.times, markerRows: loaded.rows },
       pbfAdded: loaded.pbfAdded,
     }
+  })
+
+  ipcMain.handle('penijoy-marker-nav-load', () => loadLocalNavMarkers())
+
+  ipcMain.handle('penijoy-scene-editor-swap', async (event, raw: { id?: number; startSec?: number; playOnly?: boolean }) => {
+    const win = BrowserWindow.fromWebContents(event.sender)
+    const id = Number(raw?.id)
+    if (!win || !Number.isFinite(id)) return { ok: false, error: 'Invalid request' }
+    return swapSceneEditorFile(win, id, penijoySession, {
+      playOnly: !!raw?.playOnly,
+      startSec: Number(raw?.startSec) || 0,
+    })
+  })
+
+  // Cursor in the sender window's content coordinates (DIP), for hover state over native child windows such as mpv
+  ipcMain.handle('penijoy-cursor-client-point', (event) => {
+    const win = BrowserWindow.fromWebContents(event.sender)
+    if (!win) return null
+    const cursor = screen.getCursorScreenPoint()
+    const bounds = win.getContentBounds()
+    const zoom = event.sender.getZoomFactor()
+    return { x: (cursor.x - bounds.x) / zoom, y: (cursor.y - bounds.y) / zoom }
   })
 
   ipcMain.handle('penijoy-scene-editor-state-save', (_e, rawPayload: unknown) => {
@@ -1246,6 +1416,37 @@ app.whenReady().then(() => {
       })
     }
     return { ok: true as const, mrNo: r.mr_no, timeSec: r.timeSec, created: r.created }
+  })
+
+  const navPickerIds = (v: unknown): number[] => Array.isArray(v)
+    ? v.map((n) => Math.round(Number(n))).filter((n) => Number.isFinite(n) && n > 0)
+    : []
+
+  ipcMain.handle('penijoy-open-marker-nav-picker', (event, raw: unknown) => {
+    const p = raw as { actresses?: unknown; categories?: unknown; categoryOp?: unknown } | null
+    const parent = BrowserWindow.fromWebContents(event.sender)
+    if (!parent) return { ok: false as const, error: 'Scene editor is not open' }
+    const op = p?.categoryOp === 'or' ? 'or' : 'and'
+    return { ok: openMarkerNavPicker(parent, penijoySession, navPickerIds(p?.actresses), navPickerIds(p?.categories), op) }
+  })
+
+  ipcMain.on('penijoy-marker-nav-picker-apply', (event, raw: unknown) => {
+    const from = BrowserWindow.fromWebContents(event.sender)
+    const parent = from?.getParentWindow()
+    if (!parent || parent.isDestroyed()) return
+    const p = raw as { actresses?: unknown; categories?: unknown; categoryOp?: unknown } | null
+    parent.webContents.send('scene-editor-nav-picker', {
+      actresses: navPickerIds(p?.actresses),
+      categories: navPickerIds(p?.categories),
+      categoryOp: p?.categoryOp === 'or' ? 'or' : 'and',
+    })
+    if (from && !from.isDestroyed()) from.close()
+  })
+
+  ipcMain.on('penijoy-marker-nav-picker-op', (event, op: unknown) => {
+    const parent = BrowserWindow.fromWebContents(event.sender)?.getParentWindow()
+    if (!parent || parent.isDestroyed()) return
+    parent.webContents.send('scene-editor-nav-op', op === 'or' ? 'or' : 'and')
   })
 
   ipcMain.handle('penijoy-open-marker-performer', (event, raw: unknown) => {
@@ -1627,15 +1828,6 @@ app.whenReady().then(() => {
       console.error('[penijoy-delete-file] db cleanup error:', dbErr)
     }
     return { ok: true }
-  })
-
-  ipcMain.handle('penijoy-delete-library-row', (_e, filePath: string) => {
-    try {
-      deleteLibraryByPath(filePath)
-      return { ok: true }
-    } catch (err) {
-      return { ok: false, error: String(err) }
-    }
   })
 
   ipcMain.handle('penijoy-set-movie-active', (_e, force: boolean) => {

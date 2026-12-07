@@ -17,6 +17,9 @@ type SceneEditorDeps = {
 
 let deps: SceneEditorDeps | null = null
 
+/** Marker navigation filters handed to the editor (web MY MARKER → PLAY MARKERS) */
+export type NavFilter = { actresses: number[]; categories: number[]; categoryOp: 'and' | 'or' }
+
 export function configureSceneEditor(d: SceneEditorDeps): void {
   deps = d
 }
@@ -58,7 +61,7 @@ function bringSceneEditorToFront(win: BrowserWindow): void {
 export async function openSceneEditor(
   id: number,
   ses: Session,
-  options?: { playOnly?: boolean; startSec?: number; endSec?: number; cutStartSec?: number; cutEndSec?: number },
+  options?: { playOnly?: boolean; startSec?: number; endSec?: number; cutStartSec?: number; cutEndSec?: number; navMrNo?: number; navFilter?: NavFilter },
 ): Promise<{ ok: boolean; error?: string }> {
   if (!deps) return { ok: false, error: 'Scene editor not configured' }
   if (!Number.isFinite(id)) return { ok: false, error: 'Invalid id' }
@@ -78,7 +81,7 @@ export async function openSceneEditor(
   if (existing && !existing.isDestroyed()) {
     if (options?.playOnly) {
       existing.setTitle(sceneEditorTitle(info.file_name))
-      existing.webContents.send('scene-editor-play-only', { startSec, endSec })
+      existing.webContents.send('scene-editor-play-only', { startSec, endSec, navMrNo: options.navMrNo, navFilter: options.navFilter })
     } else {
       // Scene button and similar — restore the side previews
       existing.setTitle(sceneEditorTitle(info.file_name))
@@ -88,7 +91,7 @@ export async function openSceneEditor(
     return { ok: true }
   }
 
-  const lim = await fetchSceneDurationLimits(ses)
+  const query = await sceneEditorQuery(id, info, ses, { ...options, startSec, endSec })
 
   const state = getWindowState('sceneEditor', 1280, 800)
   const win = new BrowserWindow({
@@ -111,33 +114,8 @@ export async function openSceneEditor(
 
   win.setMenu(null)
 
-  const query: Record<string, string> = {
-    id: String(id),
-    name: info.file_name,
-    path: info.file_path,
-    publicMinSec: String(lim.public.minDurationSec),
-    publicMaxSec: String(lim.public.maxDurationSec),
-    privateMinSec: String(lim.private.minDurationSec),
-    privateMaxSec: String(lim.private.maxDurationSec),
-    exportWidth: String(lim.maxExportVideoWidth),
-    markerEps: String(getCachedMarkerEpsSec()),
-  }
-  if (info.mv_no && info.mv_no > 0) query.mvNo = String(info.mv_no)
-  if (options?.playOnly) query.playOnly = '1'
-  if (startSec !== null) query.t = String(startSec)
-  if (endSec !== null) query.e = String(endSec)
-  if (
-    options?.cutStartSec !== undefined && options.cutEndSec !== undefined
-    && Number.isFinite(options.cutStartSec) && Number.isFinite(options.cutEndSec)
-    && options.cutEndSec > options.cutStartSec
-  ) {
-    query.cs = String(options.cutStartSec)
-    query.ce = String(options.cutEndSec)
-  }
-
+  loadSceneEditorPage(win, query)
   if (deps.viteDevServerUrl) {
-    const params = new URLSearchParams(query).toString()
-    win.loadURL(`${deps.viteDevServerUrl}/scene-editor.html?${params}`)
     // Dev mode: open DevTools but leave focus on the editor.
     win.webContents.once('did-finish-load', () => {
       try { win.webContents.openDevTools({ mode: 'detach', activate: false }) } catch { /* ignore */ }
@@ -145,8 +123,6 @@ export async function openSceneEditor(
     win.webContents.once('devtools-opened', () => {
       setTimeout(() => bringSceneEditorToFront(win), 50)
     })
-  } else {
-    win.loadFile(path.join(deps.rendererDist, 'scene-editor.html'), { query })
   }
 
   win.once('ready-to-show', () => {
@@ -160,9 +136,83 @@ export async function openSceneEditor(
     win.webContents.send('scene-editor-focus')
   })
   win.on('closed', () => {
-    if (openWindows.get(id) === win) openWindows.delete(id)
+    for (const [openId, openWin] of openWindows) {
+      if (openWin === win) openWindows.delete(openId)
+    }
   })
 
+  return { ok: true }
+}
+
+async function sceneEditorQuery(
+  id: number,
+  info: { file_path: string; file_name: string; mv_no: number | null },
+  ses: Session,
+  options: { playOnly?: boolean; startSec: number | null; endSec: number | null; cutStartSec?: number; cutEndSec?: number; navMrNo?: number; navFilter?: NavFilter },
+): Promise<Record<string, string>> {
+  const lim = await fetchSceneDurationLimits(ses)
+  const query: Record<string, string> = {
+    id: String(id),
+    name: info.file_name,
+    path: info.file_path,
+    publicMinSec: String(lim.public.minDurationSec),
+    publicMaxSec: String(lim.public.maxDurationSec),
+    privateMinSec: String(lim.private.minDurationSec),
+    privateMaxSec: String(lim.private.maxDurationSec),
+    exportWidth: String(lim.maxExportVideoWidth),
+    markerEps: String(getCachedMarkerEpsSec()),
+  }
+  if (info.mv_no && info.mv_no > 0) query.mvNo = String(info.mv_no)
+  if (options.playOnly) query.playOnly = '1'
+  if (options.startSec !== null) query.t = String(options.startSec)
+  if (options.endSec !== null) query.e = String(options.endSec)
+  if (options.navMrNo && options.navMrNo > 0) query.navMr = String(options.navMrNo)
+  if (options.navFilter) query.navFilter = JSON.stringify(options.navFilter)
+  if (
+    options.cutStartSec !== undefined && options.cutEndSec !== undefined
+    && Number.isFinite(options.cutStartSec) && Number.isFinite(options.cutEndSec)
+    && options.cutEndSec > options.cutStartSec
+  ) {
+    query.cs = String(options.cutStartSec)
+    query.ce = String(options.cutEndSec)
+  }
+  return query
+}
+
+function loadSceneEditorPage(win: BrowserWindow, query: Record<string, string>): void {
+  if (!deps) return
+  if (deps.viteDevServerUrl) {
+    void win.loadURL(`${deps.viteDevServerUrl}/scene-editor.html?${new URLSearchParams(query).toString()}`)
+  } else {
+    void win.loadFile(path.join(deps.rendererDist, 'scene-editor.html'), { query })
+  }
+}
+
+/** Marker navigation: reload this editor window with another library file. The page unload closes mpv and saves the cut. */
+export async function swapSceneEditorFile(
+  win: BrowserWindow,
+  id: number,
+  ses: Session,
+  options: { playOnly: boolean; startSec: number },
+): Promise<{ ok: boolean; error?: string }> {
+  if (!deps) return { ok: false, error: 'Scene editor not configured' }
+  const info = getSceneMediaInfo(id)
+  if (!info) return { ok: false, error: 'File not found' }
+  const other = openWindows.get(id)
+  if (other && other !== win && !other.isDestroyed()) other.close()
+  for (const [openId, openWin] of openWindows) {
+    if (openWin === win) openWindows.delete(openId)
+  }
+  openWindows.set(id, win)
+  const query = await sceneEditorQuery(id, info, ses, {
+    playOnly: options.playOnly,
+    startSec: Math.max(0, options.startSec),
+    endSec: null,
+  })
+  // The reloaded page keeps the navigation rating level only for this swap
+  query.navSwap = '1'
+  win.setTitle(sceneEditorTitle(info.file_name))
+  loadSceneEditorPage(win, query)
   return { ok: true }
 }
 
@@ -287,6 +337,62 @@ export function setMarkerCategoryUrlIdx(mrNo: number, fromEditor = true): void {
 }
 
 let performerWin: BrowserWindow | null = null
+let navPickerWin: BrowserWindow | null = null
+
+/** Actress + My Category filter in one window. Same lists as the web MY MARKER page. */
+export function openMarkerNavPicker(
+  parent: BrowserWindow,
+  ses: Session,
+  actresses: number[],
+  categories: number[],
+  categoryOp: 'and' | 'or',
+): boolean {
+  if (!deps || parent.isDestroyed()) return false
+  const url = `${BASE_URL}/index.php?link=page/markerNavPicker&actresses=${actresses.slice(0, 200).join(',')}&categories=${categories.slice(0, 200).join(',')}&op=${categoryOp}&isModal=1`
+  const title = 'Marker Filter'
+  if (navPickerWin && !navPickerWin.isDestroyed()) {
+    if (navPickerWin.getParentWindow() !== parent) {
+      navPickerWin.close()
+    } else {
+      void navPickerWin.loadURL(url)
+      if (navPickerWin.isMinimized()) navPickerWin.restore()
+      navPickerWin.show()
+      navPickerWin.focus()
+      return true
+    }
+  }
+  const state = getWindowState('markerNavPicker', 760, 760)
+  const win = new BrowserWindow({
+    parent,
+    width: state.width,
+    height: state.height,
+    x: state.x,
+    y: state.y,
+    minWidth: 600,
+    minHeight: 480,
+    title,
+    backgroundColor: '#111111',
+    autoHideMenuBar: true,
+    icon: deps.iconPath,
+    webPreferences: {
+      preload: deps.preloadPath,
+      session: ses,
+      nodeIntegration: false,
+      contextIsolation: true,
+    },
+  })
+  if (state.isMaximized) win.maximize()
+  win.setMenu(null)
+  win.webContents.setUserAgent(COLLECTOR_UA)
+  win.on('page-title-updated', (e) => { e.preventDefault() })
+  trackWindowState(win, 'markerNavPicker')
+  navPickerWin = win
+  win.on('closed', () => {
+    if (navPickerWin === win) navPickerWin = null
+  })
+  void win.loadURL(url)
+  return true
+}
 
 export function openMarkerPerformerWindow(parent: BrowserWindow, mrNo: number, timeSec: number | null): boolean {
   if (!deps || parent.isDestroyed() || !(mrNo > 0)) return false

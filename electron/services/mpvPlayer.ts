@@ -508,6 +508,8 @@ async function connectIpc(pipeName: string): Promise<MpvIpc> {
   throw last instanceof Error ? last : new Error('mpv IPC did not open')
 }
 
+let playerSpawnSeq = 0
+
 async function spawnPlayer(opts: {
   webContentsId: number
   role: Role
@@ -519,7 +521,8 @@ async function spawnPlayer(opts: {
 }): Promise<Session> {
   const bin = findMpvBinary()
   if (!bin) throw new Error('mpv.exe was not found')
-  const pipeName = `\\\\.\\pipe\\penijoy-mpv-${opts.webContentsId}-${opts.role}`
+  // A reloaded editor keeps its webContentsId while the previous mpv may still hold its pipe
+  const pipeName = `\\\\.\\pipe\\penijoy-mpv-${opts.webContentsId}-${opts.role}-${++playerSpawnSeq}`
   const rect = screenRect(opts.win, opts.bounds)
   const proc = spawn(bin, [
     '--no-config',

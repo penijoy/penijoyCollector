@@ -3,13 +3,17 @@ import path from 'node:path'
 import type { Session } from 'electron'
 import {
   getDb,
+  getLibraryDurationSec,
   getLibraryItemById,
+  markLibraryDurationFailed,
+  setLibraryDuration,
   isPbfImported,
   setPbfImported,
   type LibraryItem,
 } from '../db'
-import { saveMarker, deleteMarker, fetchMarkers, type ServerMarker, type ServerMarkerImage } from './api'
+import { saveMarker, deleteMarker, fetchMarkers, moveMarkerFile, type ServerMarker, type ServerMarkerImage } from './api'
 import { captureSceneFrame } from './sceneCapture'
+import { probeDurationSec } from './mediaProxy'
 import { getScenePbfMarkers } from './sceneEditor'
 import { MARKER_SCREENSHOT_MAX_WIDTH } from '../../src/config'
 
@@ -168,6 +172,32 @@ async function listForItem(item: LibraryItem): Promise<Listed> {
   return { ok: true, markers: listed.markers.filter((m) => m.src_file_size_bytes === item.file_size) }
 }
 
+async function markerSavePayload(item: LibraryItem, ms: number): Promise<{
+  mv_no: number
+  src_file_size_bytes: number
+  mr_time_ms: number
+  src_duration_sec?: number
+}> {
+  let durationSec = getLibraryDurationSec(item.id)
+  if (durationSec === 0 && fs.existsSync(item.file_path)) {
+    const dur = await probeDurationSec(item.file_path)
+    const sec = dur != null && dur > 0 ? Math.floor(dur) : 0
+    if (sec > 0) {
+      setLibraryDuration(item.id, sec)
+      durationSec = sec
+    } else {
+      markLibraryDurationFailed([item.id])
+    }
+  }
+  if (durationSec < 0) durationSec = 0
+  return {
+    mv_no: item.mv_no!,
+    src_file_size_bytes: item.file_size,
+    mr_time_ms: ms,
+    ...(durationSec > 0 ? { src_duration_sec: durationSec } : {}),
+  }
+}
+
 function markerTimes(markers: ServerMarker[]): number[] {
   return markers.map((m) => m.mr_time_ms / 1000).sort((a, b) => a - b)
 }
@@ -235,11 +265,7 @@ async function importPbf(item: LibraryItem): Promise<{ added: number; auth: bool
     if (isDropped(item.id, ms)) continue
     emit(item.id, { type: 'progress', current: step + 1, total: pbfMs.length })
     const image = await readMarkerImage(item, ms)
-    const r = await saveMarker(deps.session, {
-      mv_no: item.mv_no,
-      src_file_size_bytes: item.file_size,
-      mr_time_ms: ms,
-    }, image)
+    const r = await saveMarker(deps.session, await markerSavePayload(item, ms), image)
     if (isCancelled(item.id) || isDropped(item.id, ms)) {
       if (r.ok) void deleteMarker(deps.session, { mr_no: r.mr_no })
       if (isCancelled(item.id)) return { added, auth: false }
@@ -365,11 +391,7 @@ export async function addServerMarker(libraryId: number, timeSec: number): Promi
   unmarkDropped(libraryId, ms)
 
   // Save the row first. The server snaps to an existing marker within eps and returns created.
-  const r = await saveMarker(deps.session, {
-    mv_no: item.mv_no,
-    src_file_size_bytes: item.file_size,
-    mr_time_ms: ms,
-  })
+  const r = await saveMarker(deps.session, await markerSavePayload(item, ms))
   if (!r.ok) return { ok: false, error: r.error, auth: r.auth }
   const finalMs = Number.isFinite(r.mr_time_ms) ? Number(r.mr_time_ms) : ms
   const created = r.created === true
@@ -514,4 +536,32 @@ export async function purgeFileMarkers(item: LibraryItem): Promise<void> {
   if (!item.mv_no) return
   const r = await deleteMarker(deps.session, { mv_no: item.mv_no, src_file_size_bytes: item.file_size })
   if (!r.ok) console.error('[markerSync] server marker purge failed:', item.file_path, r.error)
+}
+
+/**
+ * The original was replaced by its encode, so the file size changed: move server markers / scenes and local screenshots
+ * to the new size. `before` is the row as it was before the swap. Skipped while another copy still has the old size.
+ */
+export async function moveFileMarkers(before: LibraryItem, newSize: number, durationSec: number): Promise<void> {
+  if (!deps || !before.mv_no || before.file_size === newSize) return
+  const copy = getDb().prepare(
+    'SELECT 1 FROM library WHERE mv_no = ? AND file_size = ? AND id != ? LIMIT 1'
+  ).get(before.mv_no, before.file_size, before.id)
+  if (copy) return
+
+  const dir = path.dirname(markerImagePath(before, 0))
+  const names = await fs.promises.readdir(dir).catch(() => [] as string[])
+  for (const name of names) {
+    if (!name.startsWith(`${before.file_size}_`)) continue
+    const moved = `${newSize}_${name.slice(`${before.file_size}_`.length)}`
+    await fs.promises.rename(path.join(dir, name), path.join(dir, moved)).catch(() => {})
+  }
+
+  const r = await moveMarkerFile(deps.session, {
+    mv_no: before.mv_no,
+    from_size: before.file_size,
+    to_size: newSize,
+    src_duration_sec: durationSec,
+  })
+  if (!r.ok) console.error('[markerSync] server marker move failed:', before.file_path, r.error)
 }

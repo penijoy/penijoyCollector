@@ -1136,7 +1136,7 @@ async function readMarkerApiResponse<T>(res: Response): Promise<MarkerApiResult<
 /** Register a marker (same mr_no if it already exists) and optionally replace the screenshot */
 export async function saveMarker(
   ses: Session,
-  payload: { mv_no: number; src_file_size_bytes: number; mr_time_ms: number },
+  payload: { mv_no: number; src_file_size_bytes: number; mr_time_ms: number; src_duration_sec?: number },
   image?: Buffer,
 ): Promise<MarkerApiResult<{ mr_no: number; mr_time_ms?: number; created?: boolean; image: ServerMarkerImage | null }>> {
   try {
@@ -1144,6 +1144,9 @@ export async function saveMarker(
     form.append('mv_no', String(payload.mv_no))
     form.append('src_file_size_bytes', String(payload.src_file_size_bytes))
     form.append('mr_time_ms', String(payload.mr_time_ms))
+    if (payload.src_duration_sec && payload.src_duration_sec > 0) {
+      form.append('src_duration_sec', String(Math.floor(payload.src_duration_sec)))
+    }
     if (image) {
       form.append('image', image, { filename: 'marker.jpg', contentType: 'image/jpeg', knownLength: image.length })
     }
@@ -1172,6 +1175,58 @@ export async function deleteMarker(
       headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'X-Requested-With': 'XMLHttpRequest' },
     }, ses)
     return await readMarkerApiResponse(res)
+  } catch (err) {
+    return { ok: false, error: String(err) }
+  }
+}
+
+/** Move my markers and scenes of one file (title + file size) to the new size after the original was replaced */
+export async function moveMarkerFile(
+  ses: Session,
+  data: { mv_no: number; from_size: number; to_size: number; src_duration_sec: number },
+): Promise<MarkerApiResult<{ markers: number; scenes: number }>> {
+  try {
+    const params = Object.fromEntries(Object.entries(data).map(([k, v]) => [k, String(v)]))
+    const res = await apiFetch('/index.php?link=page/api/markerMoveFile.json', {
+      method: 'POST',
+      body: new URLSearchParams(params).toString(),
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'X-Requested-With': 'XMLHttpRequest' },
+    }, ses)
+    return await readMarkerApiResponse(res)
+  } catch (err) {
+    return { ok: false, error: String(err) }
+  }
+}
+
+export type MarkerNavServerMarker = {
+  mr_no: number
+  mv_no: number
+  src_file_size_bytes: number
+  mr_time_ms: number
+  user_rating: number
+  actresses: number[]
+  categories: number[]
+}
+export type MarkerNavActress = { ac_no: number; name: string; name_ja: string; thumb: string; count: number }
+export type MarkerNavCategory = { ct_no: number; name: string; depth: number }
+
+/** Every marker I own with cast, My Category and rating — scene editor marker navigation */
+export async function fetchMarkerNav(ses: Session): Promise<MarkerApiResult<{
+  markers: MarkerNavServerMarker[]
+  actresses: MarkerNavActress[]
+  categories: MarkerNavCategory[]
+}>> {
+  try {
+    const res = await apiFetch('/index.php?link=page/api/markerNav.json', {
+      headers: { 'X-Requested-With': 'XMLHttpRequest' },
+    }, ses)
+    const r = await readMarkerApiResponse<{
+      markers: MarkerNavServerMarker[]
+      actresses: MarkerNavActress[]
+      categories: MarkerNavCategory[]
+    }>(res)
+    if (r.ok) r.actresses = r.actresses.map((a) => ({ ...a, thumb: a.thumb ? resolveServerUrl(a.thumb) : '' }))
+    return r
   } catch (err) {
     return { ok: false, error: String(err) }
   }

@@ -241,12 +241,196 @@ async function openAboutModal() {
   })
 }
 
+type LibraryWindowHooks = {
+  _libraryListenersOff?: () => void
+  _libraryReloadAll?: () => void
+  _libraryResetFilters?: () => void
+  _libraryRemoveRow?: (filePath: string) => void
+}
+
+/** Confirm, then delete the file from disk and its library record. Resolves true when it was deleted. */
+function confirmDeleteFile(filePath: string): Promise<boolean> {
+  const fileName = filePath.split(/[\\/]/).pop() ?? filePath
+  const modal = document.createElement('div')
+  modal.className = 'modal-overlay'
+  modal.innerHTML = `
+    <div class="modal-dialog modal-dialog--sm">
+      <div class="modal-header">
+        <h2>Delete</h2>
+      </div>
+      <div class="modal-body">
+        <p class="delete-modal-filename" title="${escapeHtmlLite(filePath)}">${escapeHtmlLite(fileName)}</p>
+        <p class="delete-modal-desc">Remove this item from the library?</p>
+        <p class="delete-modal-warn">The file will also be permanently deleted from disk. This cannot be undone.</p>
+      </div>
+      <div class="modal-footer">
+        <button type="button" id="delete-confirm-btn" class="btn-danger">Delete</button>
+        <button type="button" id="delete-cancel-btn" class="btn-secondary">Cancel</button>
+      </div>
+    </div>
+  `
+  document.body.appendChild(modal)
+
+  return new Promise<boolean>((resolve) => {
+    modal.querySelector('#delete-confirm-btn')!.addEventListener('click', async () => {
+      modal.remove()
+      const result = await window.ipcRenderer.invoke('penijoy-delete-file', filePath) as { ok: boolean; error?: string }
+      if (!result.ok) alert(`Delete failed:\n${result.error ?? ''}`)
+      resolve(result.ok)
+    })
+    modal.querySelector('#delete-cancel-btn')!.addEventListener('click', () => {
+      modal.remove()
+      resolve(false)
+    })
+    modal.addEventListener('click', (e) => {
+      if (e.target === modal) { modal.remove(); resolve(false) }
+    })
+  })
+}
+
+// ── Conversion Queue ─────────────────────────────────────────────────────────
+
+type ProxyQueueItem = {
+  key: string
+  id: number
+  lan: boolean
+  filePath: string
+  fileName: string
+  status: 'queued' | 'running' | 'done' | 'failed' | 'cancelled'
+  mode: 'remux' | 'audio-encode' | 'transcode'
+  timeSec?: number
+  durationSec?: number
+  error?: string
+}
+
+const QUEUE_MODE_LABELS: Record<ProxyQueueItem['mode'], string> = {
+  'remux':        'Remuxing',
+  'audio-encode': 'Converting audio',
+  'transcode':    'Transcoding',
+}
+
+let queueJobs: ProxyQueueItem[] = []
+// Rows are rebuilt only when this changes; progress ticks update bars in place so a button is not swapped out mid-click
+let queueListShape = ''
+
+function queuePercent(j: ProxyQueueItem): number {
+  if (j.status === 'done') return 100
+  if (j.status !== 'running' || !j.timeSec || !j.durationSec) return 0
+  return Math.min(99, Math.floor(j.timeSec / j.durationSec * 100))
+}
+
+function queueStatusText(j: ProxyQueueItem): string {
+  if (j.status === 'running') return `${QUEUE_MODE_LABELS[j.mode]} ${queuePercent(j)}%`
+  if (j.status === 'queued') return 'Waiting'
+  if (j.status === 'done') return 'Done'
+  if (j.status === 'failed') return 'Failed'
+  return 'Cancelled'
+}
+
+function renderQueue() {
+  const active = queueJobs.filter(j => j.status === 'queued' || j.status === 'running').length
+  const spinner = document.getElementById('btn-queue-spinner')
+  const count = document.getElementById('btn-queue-count')
+  if (spinner && count) {
+    spinner.hidden = active === 0
+    count.hidden = active === 0
+    count.textContent = String(active)
+  }
+
+  const list = document.getElementById('queue-list')
+  if (!list) return
+  const shape = queueJobs.map(j => `${j.key}:${j.status}`).join(',')
+  if (shape !== queueListShape) {
+    queueListShape = shape
+    list.innerHTML = queueJobs.length
+      ? queueJobs.map(j => {
+          const actions = j.status === 'queued' || j.status === 'running'
+            ? '<button type="button" class="btn-secondary" data-queue-action="cancel">Cancel</button>'
+            : (j.status === 'done' ? '' : '<button type="button" class="btn-secondary" data-queue-action="retry">Retry</button>')
+              + (j.status === 'failed' ? '<button type="button" class="btn-danger" data-queue-action="delete">Delete Library</button>' : '')
+              + '<button type="button" class="btn-secondary" data-queue-action="remove">Remove</button>'
+          return `<li class="queue-item queue-item--${j.status}" data-key="${escapeHtmlLite(j.key)}">` +
+            `<div class="queue-item-head">` +
+              `<span class="queue-item-name" title="${escapeHtmlLite(j.fileName)}">${escapeHtmlLite(j.fileName)}</span>` +
+              (j.lan ? '<span class="queue-item-tag">VR</span>' : '') +
+              `<span class="queue-item-status" title="${escapeHtmlLite(j.error ?? '')}"></span>` +
+            `</div>` +
+            `<div class="queue-item-bar"><span></span></div>` +
+            `<div class="queue-item-actions">${actions}</div>` +
+          `</li>`
+        }).join('')
+      : '<li class="queue-empty">No conversions in the queue.</li>'
+  }
+  list.querySelectorAll<HTMLLIElement>('.queue-item').forEach((li, i) => {
+    const j = queueJobs[i]
+    li.querySelector<HTMLElement>('.queue-item-status')!.textContent = queueStatusText(j)
+    li.querySelector<HTMLElement>('.queue-item-bar > span')!.style.width = `${queuePercent(j)}%`
+  })
+}
+
+function openQueueModal() {
+  if (document.getElementById('queue-modal')) return
+  const overlay = document.createElement('div')
+  overlay.className = 'modal-overlay'
+  overlay.id = 'queue-modal'
+  overlay.innerHTML = `
+    <div class="modal-dialog queue-modal-dialog">
+      <div class="modal-header">
+        <h2>Conversion Queue</h2>
+        <button type="button" class="modal-close" aria-label="Close">&times;</button>
+      </div>
+      <div class="modal-body">
+        <p class="settings-hint">Videos that need converting for playback are processed one at a time. Closing the player or scene editor keeps them in the queue.</p>
+        <ul class="queue-list" id="queue-list"></ul>
+      </div>
+      <div class="modal-footer">
+        <button type="button" id="queue-clear-btn" class="btn-secondary">Clear Finished</button>
+        <button type="button" id="queue-close-btn" class="btn-primary">Close</button>
+      </div>
+    </div>
+  `
+  document.body.appendChild(overlay)
+  queueListShape = ''
+  renderQueue()
+
+  const close = () => overlay.remove()
+  overlay.querySelector('.modal-close')!.addEventListener('click', close)
+  overlay.querySelector('#queue-close-btn')!.addEventListener('click', close)
+  overlay.addEventListener('click', (e) => {
+    if (e.target === overlay) close()
+  })
+  overlay.querySelector('#queue-clear-btn')!.addEventListener('click', () => {
+    window.ipcRenderer.invoke('penijoy-proxy-queue-remove').catch(() => {})
+  })
+  overlay.querySelector('#queue-list')!.addEventListener('click', (e) => {
+    const btn = (e.target as HTMLElement).closest<HTMLButtonElement>('[data-queue-action]')
+    const key = btn?.closest<HTMLLIElement>('.queue-item')?.dataset.key
+    if (!btn || !key) return
+    if (btn.dataset.queueAction === 'delete') {
+      // Deleting the file also drops its queue entries
+      const job = queueJobs.find(j => j.key === key)
+      if (!job) return
+      void confirmDeleteFile(job.filePath).then((ok) => {
+        if (ok) (window as unknown as LibraryWindowHooks)._libraryRemoveRow?.(job.filePath)
+      })
+      return
+    }
+    window.ipcRenderer.invoke(`penijoy-proxy-queue-${btn.dataset.queueAction}`, key).catch(() => {})
+  })
+}
+
+window.ipcRenderer.on('proxy-queue-update', (_event, jobs: ProxyQueueItem[]) => {
+  queueJobs = jobs
+  renderQueue()
+})
+
 // Register the menu-action listener only once
 window.ipcRenderer.on('menu-action', (_event, action: string) => {
   if (action === 'logout')  doLogout()
   if (action === 'settings') openSettingsModal()
   if (action === 'rebuild')  doRebuild()
   if (action === 'quickscan') doQuickScan()
+  if (action === 'queue') openQueueModal()
   if (action === 'about') void openAboutModal()
 })
 
@@ -258,6 +442,7 @@ async function openSettingsModal() {
   const playerMode: { mode: 'penijoy' | 'system' } = await window.ipcRenderer.invoke('penijoy-get-player-mode')
   const screenshotDir: { path: string } = await window.ipcRenderer.invoke('penijoy-get-screenshot-dir')
   const proxyCacheDir: { path: string } = await window.ipcRenderer.invoke('penijoy-get-proxy-cache-dir')
+  const replaceOriginal: { enabled: boolean } = await window.ipcRenderer.invoke('penijoy-get-replace-original')
   const libraryPaths: string[] = await window.ipcRenderer.invoke('penijoy-get-library-paths')
 
   const modal = document.createElement('div')
@@ -303,6 +488,11 @@ async function openSettingsModal() {
             <button type="button" id="settings-proxy-cache-dir-open" class="btn-add">Open</button>
             <button type="button" id="settings-proxy-cache-dir-change" class="btn-add">Change</button>
           </div>
+          <label class="settings-row settings-checkbox">
+            <input type="checkbox" id="settings-replace-original" ${replaceOriginal.enabled ? 'checked' : ''} />
+            <span>Replace original after encoding</span>
+          </label>
+          <p class="settings-hint">Videos converted for the VR player are encoded next to the original, which then goes to the Recycle Bin. Markers and scenes move to the new file.</p>
         </div>
 
         <div class="settings-section">
@@ -326,6 +516,7 @@ async function openSettingsModal() {
   let currentScreenshotDir = screenshotDir.path
   const initialProxyCacheDir = proxyCacheDir.path
   let currentProxyCacheDir = proxyCacheDir.path
+  const initialReplaceOriginal = replaceOriginal.enabled
   const initialPaths = [...libraryPaths]
 
   const listEl = modal.querySelector('#library-paths-list') as HTMLUListElement
@@ -353,6 +544,7 @@ async function openSettingsModal() {
     (modal.querySelector('#settings-player-mode') as HTMLSelectElement).value !== initialPlayerMode ||
     currentScreenshotDir !== initialScreenshotDir ||
     currentProxyCacheDir !== initialProxyCacheDir ||
+    (modal.querySelector('#settings-replace-original') as HTMLInputElement).checked !== initialReplaceOriginal ||
     paths.length !== initialPaths.length ||
     paths.some((p, i) => p !== initialPaths[i])
 
@@ -373,9 +565,11 @@ async function openSettingsModal() {
   const startupInput     = modal.querySelector('#settings-startup')      as HTMLInputElement
   const trayOnCloseInput = modal.querySelector('#settings-tray-on-close') as HTMLInputElement
   const playerModeSelect = modal.querySelector('#settings-player-mode') as HTMLSelectElement
+  const replaceOriginalInput = modal.querySelector('#settings-replace-original') as HTMLInputElement
   startupInput.addEventListener('change', updateConfirmState)
   trayOnCloseInput.addEventListener('change', updateConfirmState)
   playerModeSelect.addEventListener('change', updateConfirmState)
+  replaceOriginalInput.addEventListener('change', updateConfirmState)
 
   const screenshotDirEl = modal.querySelector('#settings-screenshot-dir') as HTMLSpanElement
   screenshotDirEl.textContent = currentScreenshotDir
@@ -417,6 +611,9 @@ async function openSettingsModal() {
     }
     if (currentProxyCacheDir !== initialProxyCacheDir) {
       await window.ipcRenderer.invoke('penijoy-set-proxy-cache-dir', currentProxyCacheDir)
+    }
+    if (replaceOriginalInput.checked !== initialReplaceOriginal) {
+      await window.ipcRenderer.invoke('penijoy-set-replace-original', replaceOriginalInput.checked)
     }
     await window.ipcRenderer.invoke('penijoy-set-library-paths', paths)
     close()
@@ -463,6 +660,7 @@ type LibraryRow = {
   dir_path: string
   file_name: string
   file_size: number
+  duration_sec?: number
   mv_no: number | null
   mv_id: string | null
   status: string
@@ -482,6 +680,15 @@ function formatFileSize(bytes: number): string {
   if (bytes >= 1_048_576)     return (bytes / 1_048_576).toFixed(0) + ' MB'
   if (bytes >= 1_024)         return (bytes / 1_024).toFixed(0) + ' KB'
   return bytes + ' B'
+}
+
+function formatDuration(sec: number | undefined): string {
+  if (sec == null || sec <= 0) return '—'
+  const h = Math.floor(sec / 3600)
+  const m = Math.floor((sec % 3600) / 60)
+  const s = sec % 60
+  if (h > 0) return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
+  return `${m}:${String(s).padStart(2, '0')}`
 }
 
 function renderStatusBadge(status: string): string {
@@ -516,6 +723,11 @@ function renderLibrary(mbNick?: string) {
       <header class="library-header">
         <h1>${mbNick ? `<span class="library-nick">${mbNick}</span> ` : ''}Local Jav Library</h1>
         <p class="library-count" id="library-count">0 items</p>
+        <button type="button" id="btn-queue" class="btn-queue" title="Conversion Queue">
+          <span class="btn-queue-spinner" id="btn-queue-spinner" hidden></span>
+          <span>Queue</span>
+          <span class="btn-queue-count" id="btn-queue-count" hidden>0</span>
+        </button>
       </header>
 
       <div class="library-toolbar">
@@ -554,6 +766,7 @@ function renderLibrary(mbNick?: string) {
               <th class="col-filename">Filename</th>
               <th class="col-path">Folder</th>
               <th class="col-filesize">Size</th>
+              <th class="col-duration">Length</th>
               <th class="col-status">Status</th>
               <th class="col-actions">Actions</th>
             </tr>
@@ -662,6 +875,7 @@ function renderLibrary(mbNick?: string) {
       `<td class="col-filename" data-marker-count="${mc}">${filenameCellInner(item.id, highlight(item.file_name, term), mc)}</td>` +
       `<td class="col-path"><span class="open-folder-link" title="Open folder">${highlight(item.dir_path, term)}</span></td>` +
       `<td class="col-filesize">${formatFileSize(item.file_size)}</td>` +
+      `<td class="col-duration">${formatDuration(item.duration_sec)}</td>` +
       `<td class="col-status">${renderStatusBadge(item.status)}</td>` +
       `<td class="col-actions"><button type="button" class="btn-delete">Delete</button></td>` +
       `</tr>`
@@ -915,6 +1129,12 @@ function renderLibrary(mbNick?: string) {
     reloadAll()
   }
 
+  document.getElementById('btn-queue')!.addEventListener('click', () => openQueueModal())
+  window.ipcRenderer.invoke('penijoy-proxy-queue-list').then((jobs: ProxyQueueItem[]) => {
+    queueJobs = jobs
+    renderQueue()
+  }).catch(() => {})
+
   // ── Add library folder button ─────────────────────────────────
   btnAddLibrary.addEventListener('click', () => openSettingsModal())
   btnEmptyAddLibrary.addEventListener('click', () => openSettingsModal())
@@ -940,6 +1160,31 @@ function renderLibrary(mbNick?: string) {
     }
     applyFilter()
     refreshStatusCounts()
+  }
+
+  const onDurationUpdated = (_e: unknown, payload: { id?: number; duration_sec?: number }) => {
+    const libraryId = Number(payload?.id)
+    const sec = Number(payload?.duration_sec)
+    if (!Number.isFinite(libraryId) || !(sec > 0)) return
+    let changed = false
+    const a = allItems.find(r => r.id === libraryId)
+    if (a && !(a.duration_sec && a.duration_sec > 0)) { a.duration_sec = sec; changed = true }
+    const s = searchItems.find(r => r.id === libraryId)
+    if (s && !(s.duration_sec && s.duration_sec > 0)) { s.duration_sec = sec; changed = true }
+    if (changed) applyFilter()
+  }
+
+  const onFileReplaced = (_e: unknown, payload: { id: number; file_path: string; file_name: string; file_size: number; duration_sec: number }) => {
+    let changed = false
+    for (const row of [allItems.find(r => r.id === payload.id), searchItems.find(r => r.id === payload.id)]) {
+      if (!row) continue
+      row.file_path = payload.file_path
+      row.file_name = payload.file_name
+      row.file_size = payload.file_size
+      row.duration_sec = payload.duration_sec
+      changed = true
+    }
+    if (changed) applyFilter()
   }
 
   const onSyncComplete = () => {
@@ -974,6 +1219,8 @@ function renderLibrary(mbNick?: string) {
   window.ipcRenderer.on('library-sync-progress',     onSyncProgress)
   window.ipcRenderer.on('library-sync-items-updated', onSyncItemsUpdated)
   window.ipcRenderer.on('library-sync-complete',     onSyncComplete)
+  window.ipcRenderer.on('library-duration-updated',  onDurationUpdated)
+  window.ipcRenderer.on('library-file-replaced',     onFileReplaced)
   window.ipcRenderer.on('watcher-init-progress',     onWatcherProgress)
   window.ipcRenderer.on('watcher-init-complete',     onWatcherComplete)
   window.ipcRenderer.on('force-logout',              onForceLogout)
@@ -982,7 +1229,7 @@ function renderLibrary(mbNick?: string) {
   // Tell the main process the renderer is ready (starts the startup watcher)
   window.ipcRenderer.send('penijoy-library-ready')
 
-  const w = window as unknown as { _libraryListenersOff?: () => void; _libraryReloadAll?: () => void; _libraryResetFilters?: () => void }
+  const w = window as unknown as LibraryWindowHooks
   w._libraryListenersOff = () => {
     window.ipcRenderer.off('library-scan-preparing',    onScanPreparing)
     window.ipcRenderer.off('library-scan-start',        onScanStart)
@@ -995,6 +1242,8 @@ function renderLibrary(mbNick?: string) {
     window.ipcRenderer.off('library-sync-progress',     onSyncProgress)
     window.ipcRenderer.off('library-sync-items-updated', onSyncItemsUpdated)
     window.ipcRenderer.off('library-sync-complete',     onSyncComplete)
+    window.ipcRenderer.off('library-duration-updated',  onDurationUpdated)
+    window.ipcRenderer.off('library-file-replaced',     onFileReplaced)
     window.ipcRenderer.off('watcher-init-progress',     onWatcherProgress)
     window.ipcRenderer.off('watcher-init-complete',     onWatcherComplete)
     window.ipcRenderer.off('force-logout',              onForceLogout)
@@ -1002,6 +1251,25 @@ function renderLibrary(mbNick?: string) {
     blind.remove()
   }
   w._libraryReloadAll = () => reloadAll()
+
+  function removeLibraryRow(filePath: string) {
+    const idx = allItems.findIndex(r => r.file_path === filePath)
+    if (idx !== -1) {
+      allItems.splice(idx, 1)
+      totalCount--
+      loadedCount--
+    }
+    const sIdx = searchItems.findIndex(r => r.file_path === filePath)
+    if (sIdx !== -1) {
+      searchItems.splice(sIdx, 1)
+      searchTotal--
+      searchLoaded--
+    }
+    renderedStart = -1; renderedEnd = -1
+    applyFilter()
+    refreshStatusCounts()
+  }
+  w._libraryRemoveRow = removeLibraryRow
 
   // Reset every filter, then reload
   w._libraryResetFilters = () => {
@@ -1124,79 +1392,8 @@ function renderLibrary(mbNick?: string) {
     if (deleteBtn) {
       const row = target.closest('tr') as HTMLTableRowElement | null
       const filePath = row?.getAttribute('data-path')
-      const fileName = filePath ? (filePath.split('\\').pop() ?? filePath.split('/').pop() ?? filePath) : ''
       if (!filePath) return
-
-      const modal = document.createElement('div')
-      modal.className = 'modal-overlay'
-      modal.innerHTML = `
-        <div class="modal-dialog modal-dialog--sm">
-          <div class="modal-header">
-            <h2>Delete</h2>
-          </div>
-          <div class="modal-body">
-            <p class="delete-modal-filename" title="${escapeHtml(filePath)}">${escapeHtml(fileName)}</p>
-            <p class="delete-modal-desc">Remove this item from the library?</p>
-            <label class="settings-row settings-checkbox delete-modal-check">
-              <input type="checkbox" id="delete-also-local" />
-              <span>Also delete file from disk</span>
-            </label>
-          </div>
-          <div class="modal-footer">
-            <button type="button" id="delete-confirm-btn" class="btn-danger">Delete</button>
-            <button type="button" id="delete-cancel-btn" class="btn-secondary">Cancel</button>
-          </div>
-        </div>
-      `
-      document.body.appendChild(modal)
-
-      await new Promise<void>((resolve) => {
-        modal.querySelector('#delete-confirm-btn')!.addEventListener('click', async () => {
-          const alsoLocal = (modal.querySelector('#delete-also-local') as HTMLInputElement).checked
-          modal.remove()
-
-          let ok = false
-          let errorMsg = ''
-
-          if (alsoLocal) {
-            const result = await window.ipcRenderer.invoke('penijoy-delete-file', filePath)
-            ok = result.ok
-            errorMsg = result.error ?? ''
-          } else {
-            const result = await window.ipcRenderer.invoke('penijoy-delete-library-row', filePath)
-            ok = result.ok
-            errorMsg = result.error ?? ''
-          }
-
-          if (!ok) {
-            alert(`Delete failed:\n${errorMsg}`)
-          } else {
-            const idx = allItems.findIndex(r => r.file_path === filePath)
-            if (idx !== -1) {
-              allItems.splice(idx, 1)
-              totalCount--
-              loadedCount--
-            }
-            const sIdx = searchItems.findIndex(r => r.file_path === filePath)
-            if (sIdx !== -1) {
-              searchItems.splice(sIdx, 1)
-              searchTotal--
-              searchLoaded--
-            }
-            renderedStart = -1; renderedEnd = -1
-            applyFilter()
-            refreshStatusCounts()
-          }
-          resolve()
-        })
-        modal.querySelector('#delete-cancel-btn')!.addEventListener('click', () => {
-          modal.remove()
-          resolve()
-        })
-        modal.addEventListener('click', (e) => {
-          if (e.target === modal) { modal.remove(); resolve() }
-        })
-      })
+      if (await confirmDeleteFile(filePath)) removeLibraryRow(filePath)
       return
     }
 

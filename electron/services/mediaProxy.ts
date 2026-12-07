@@ -30,21 +30,57 @@ let cacheDir: string | null = null
 
 export type ProxyProgress = {
   id: number
-  mode: 'probe' | 'remux' | 'audio-encode' | 'transcode' | 'ready' | 'error'
+  mode: 'probe' | 'queued' | 'remux' | 'audio-encode' | 'transcode' | 'ready' | 'error'
   timeSec?: number
   durationSec?: number
+  /** queued only: jobs that run before this one */
+  ahead?: number
   message?: string
 }
 
-type InFlight = {
-  promise: Promise<string>
-  cp: ChildProcessWithoutNullStreams | null
-  cancel: () => void
+/** Codecs a LAN player (Quest) reports it can decode, as ffprobe codec names. Without it the desktop Chromium rules apply. */
+export type PlaybackCaps = { video: string[]; audio: string[]; tenBit: boolean }
+
+export type ProxyQueueItem = {
+  key: string
+  id: number
+  lan: boolean
+  filePath: string
+  fileName: string
+  status: 'queued' | 'running' | 'done' | 'failed' | 'cancelled'
+  mode: TierMode
+  timeSec?: number
+  durationSec?: number
+  error?: string
 }
 
-const inFlight = new Map<number, InFlight>()
-// File path the media:// handler actually serves (original or proxy)
-const readyMap = new Map<number, string>()
+/** Swaps the source file for the finished encode and returns the path that replaced it. */
+export type OriginalReplacer = (id: number, srcPath: string, encodedPath: string, durationSec: number) => Promise<string>
+
+type QueueJob = ProxyQueueItem & {
+  outPath: string
+  probe: ProbeResult
+  tiers: Tier[]
+  // Captured when the job is planned, so turning the setting off mid-encode still finishes the swap
+  replacer: OriginalReplacer | null
+  cp: ChildProcessWithoutNullStreams | null
+  // Bumped on every run so a cancelled run that is still winding down cannot touch a retried one
+  run: number
+  listeners: Set<(p: ProxyProgress) => void>
+  waiters: { resolve: (outPath: string) => void; reject: (err: Error) => void }[]
+}
+
+// Run order is array order; ffmpeg runs one job at a time (parallel jobs only fight over the hardware encoder)
+const jobs: QueueJob[] = []
+const planning = new Map<string, Promise<Plan>>()
+let queueListener: (() => void) | null = null
+// File path the media:// handler actually serves (original or proxy).
+// LAN players use their own key so preparing on the Quest never swaps the file under an open desktop editor.
+const readyMap = new Map<string, string>()
+
+function readyKey(id: number, lan: boolean): string {
+  return lan ? `${id}:lan` : String(id)
+}
 
 // Detected hardware encoder (h264_nvenc / h264_qsv / h264_amf / libx264)
 let preferredH264Encoder: string | null = null
@@ -63,8 +99,17 @@ export function configureMediaProxy(dir: string): void {
   }
 }
 
-export function getProxyPath(id: number): string | null {
-  return readyMap.get(id) ?? null
+export function getProxyPath(id: number, lan = false): string | null {
+  return readyMap.get(readyKey(id, lan)) ?? null
+}
+
+// LAN player encodes go next to the source instead of the cache when set. The .part extension keeps the
+// library scanner and folder watcher from treating the unfinished file as a new video.
+const ENCODING_SUFFIX = '.penijoy-encoding.mp4.part'
+let originalReplacer: OriginalReplacer | null = null
+
+export function setOriginalReplacer(fn: OriginalReplacer | null): void {
+  originalReplacer = fn
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -177,13 +222,20 @@ function probeFile(filePath: string): Promise<ProbeResult> {
 // Audio codecs Chromium decodes inside MP4 (AC3/DTS/PCM play silently with no error)
 const MP4_AUDIO_CODECS = ['aac', 'mp3']
 
-// Whether Chromium (Electron) can play the file natively
-function isNativelyPlayable(ext: string, probe: ProbeResult): boolean {
+// Whether Chromium (Electron, or the LAN player's browser when caps is given) can play the file natively
+function isNativelyPlayable(ext: string, probe: ProbeResult, caps?: PlaybackCaps): boolean {
   const e = ext.toLowerCase()
   const vc = (probe.videoCodec ?? '').toLowerCase()
   const ac = (probe.audioCodec ?? '').toLowerCase()
   const pf = (probe.pixFmt ?? '').toLowerCase()
   const fmt = probe.formatName.toLowerCase()
+
+  if (caps) {
+    if (pf && pf !== 'yuv420p' && !(caps.tenBit && pf === 'yuv420p10le')) return false
+    if (!caps.video.includes(vc) || (ac && !caps.audio.includes(ac))) return false
+    // Matroska also reports "webm" as a format name, so only trust the extension for WebM
+    return e === '.mp4' || e === '.m4v' || e === '.mov' || e === '.webm' || fmt.includes('mov,mp4,m4a')
+  }
 
   // Only yuv420p pix_fmt is reliable (10-bit and 4:4:4 are problematic)
   if (pf && pf !== 'yuv420p') return false
@@ -207,17 +259,18 @@ function isNativelyPlayable(ext: string, probe: ProbeResult): boolean {
 // ─────────────────────────────────────────────────────────────────────────────
 // Cache helpers
 // ─────────────────────────────────────────────────────────────────────────────
+/** Cache file name without the extension. A LAN-only proxy appends `_lan`. */
 function cacheKey(id: number, srcStat: fs.Stats): string {
   const mtime = Math.floor(srcStat.mtimeMs)
   const size = srcStat.size
-  return `${id}_${mtime}_${size}.mp4`
+  return `${id}_${mtime}_${size}`
 }
 
-function cleanupOtherCachesFor(id: number, keepName: string): void {
+function cleanupOtherCachesFor(id: number, keepNames: string[]): void {
   if (!cacheDir) return
   try {
     for (const entry of fs.readdirSync(cacheDir)) {
-      if (entry.startsWith(`${id}_`) && entry !== keepName) {
+      if (entry.startsWith(`${id}_`) && !keepNames.includes(entry)) {
         try { fs.unlinkSync(path.join(cacheDir, entry)) } catch { /* ignore */ }
       }
     }
@@ -252,15 +305,15 @@ type TierMode = Exclude<ProxyProgress['mode'], 'ready' | 'error' | 'probe'>
 
 type Tier = {
   mode: TierMode
-  buildArgs: (input: string, output: string, probe: ProbeResult) => string[]
+  buildArgs: (input: string, output: string, probe: ProbeResult, keepResolution: boolean) => string[]
 }
 
-function buildTranscodeVideoArgs(probe: ProbeResult): string[] {
+function buildTranscodeVideoArgs(probe: ProbeResult, keepResolution: boolean): string[] {
   const enc = getPreferredH264Encoder()
   const args: string[] = ['-c:v', enc]
-  // 720p cap (no upscale)
+  // 720p cap (no upscale). A file that replaces the original keeps its resolution.
   const h = probe.videoHeight ?? 0
-  const needScale = h > 720
+  const needScale = !keepResolution && h > 720
   if (needScale) {
     // -2 forces an even width
     args.push('-vf', 'scale=-2:720')
@@ -286,7 +339,7 @@ function buildTranscodeVideoArgs(probe: ProbeResult): string[] {
 const TIERS: Tier[] = [
   {
     mode: 'remux',
-    buildArgs: (input, output) => [
+    buildArgs: (input, output, probe) => [
       '-y',
       '-hide_banner',
       '-loglevel', 'info',
@@ -294,6 +347,7 @@ const TIERS: Tier[] = [
       '-map', '0:v:0',
       '-map', '0:a:0?',
       '-c', 'copy',
+      ...(probe.videoCodec === 'hevc' ? ['-tag:v', 'hvc1'] : []),
       '-movflags', '+faststart',
       '-f', 'mp4',
       output,
@@ -301,7 +355,7 @@ const TIERS: Tier[] = [
   },
   {
     mode: 'audio-encode',
-    buildArgs: (input, output) => [
+    buildArgs: (input, output, probe) => [
       '-y',
       '-hide_banner',
       '-loglevel', 'info',
@@ -309,6 +363,7 @@ const TIERS: Tier[] = [
       '-map', '0:v:0',
       '-map', '0:a:0?',
       '-c:v', 'copy',
+      ...(probe.videoCodec === 'hevc' ? ['-tag:v', 'hvc1'] : []),
       '-c:a', 'aac',
       '-b:a', '160k',
       '-movflags', '+faststart',
@@ -318,14 +373,14 @@ const TIERS: Tier[] = [
   },
   {
     mode: 'transcode',
-    buildArgs: (input, output, probe) => [
+    buildArgs: (input, output, probe, keepResolution) => [
       '-y',
       '-hide_banner',
       '-loglevel', 'info',
       '-i', input,
       '-map', '0:v:0',
       '-map', '0:a:0?',
-      ...buildTranscodeVideoArgs(probe),
+      ...buildTranscodeVideoArgs(probe, keepResolution),
       '-c:a', 'aac',
       '-b:a', '160k',
       '-movflags', '+faststart',
@@ -343,6 +398,7 @@ function runTier(
   onProgress: (p: ProxyProgress) => void,
   id: number,
   setCp: (cp: ChildProcessWithoutNullStreams) => void,
+  keepResolution: boolean,
 ): Promise<{ ok: boolean; stderr: string }> {
   return new Promise((resolve) => {
     if (!ffmpegPath) {
@@ -351,7 +407,7 @@ function runTier(
     }
     let duration: number | null = probe.durationSec ?? null
     let stderrTail = ''
-    const cp = spawn(ffmpegPath, tier.buildArgs(input, output, probe), { windowsHide: true })
+    const cp = spawn(ffmpegPath, tier.buildArgs(input, output, probe, keepResolution), { windowsHide: true })
     setCp(cp)
 
     cp.stderr.on('data', (buf: Buffer) => {
@@ -386,25 +442,47 @@ function runTier(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// prepareProxy
+// Plan: probe, then the original or a cache hit is ready now; otherwise the ffmpeg tiers to queue
 // ─────────────────────────────────────────────────────────────────────────────
+type Plan = { ready: string } | { outPath: string; probe: ProbeResult; tiers: Tier[]; replacer: OriginalReplacer | null }
 
-export function prepareProxy(
+/** An encode next to the source counts as finished only when it is as long as the source (within 2s). */
+async function isFinishedEncode(encodedPath: string, probe: ProbeResult): Promise<boolean> {
+  const dur = (await probeFile(encodedPath).catch(() => null))?.durationSec ?? 0
+  if (dur <= 0) return false
+  return probe.durationSec == null || Math.abs(dur - probe.durationSec) <= 2
+}
+
+/** Swap the source for the encode. On any failure the encode stays next to the source and is served as is. */
+async function replaceOriginal(
+  replacer: OriginalReplacer,
+  id: number,
+  srcPath: string,
+  encodedPath: string,
+  probe: ProbeResult,
+): Promise<string> {
+  try {
+    if (!await isFinishedEncode(encodedPath, probe)) throw new Error('Encoded file length does not match the source')
+    const durationSec = Math.floor((await probeFile(encodedPath)).durationSec ?? 0)
+    const finalPath = await replacer(id, srcPath, encodedPath, durationSec)
+    for (const [key, p] of readyMap) {
+      if (p === srcPath || p === encodedPath) readyMap.set(key, finalPath)
+    }
+    return finalPath
+  } catch (err) {
+    console.error('[mediaProxy] replace original failed:', srcPath, err)
+    return encodedPath
+  }
+}
+
+function planProxy(
   id: number,
   filePath: string,
+  key: string,
   onProgress: (p: ProxyProgress) => void,
-  options?: { direct?: boolean },
-): Promise<string> {
-  const existing = inFlight.get(id)
-  if (existing) return existing.promise
-
-  // Play-only: serve the original with no probe or transcode (the renderer retries the normal path if playback fails)
-  if (options?.direct) {
-    readyMap.set(id, filePath)
-    return Promise.resolve(filePath)
-  }
-
-  const promise = (async () => {
+  caps?: PlaybackCaps,
+): Promise<Plan> {
+  return (async (): Promise<Plan> => {
     if (!ffmpegPath) throw new Error('ffmpeg binary not found')
     if (!ffprobePath) throw new Error('ffprobe binary not found')
     if (!cacheDir) throw new Error('mediaProxy not configured')
@@ -432,21 +510,58 @@ export function prepareProxy(
     }
 
     // A) Skip the proxy when the original plays as-is
-    if (isNativelyPlayable(ext, probe)) {
-      readyMap.set(id, filePath)
+    if (isNativelyPlayable(ext, probe, caps)) {
+      readyMap.set(key, filePath)
       onProgress({
         id,
         mode: 'ready',
         durationSec: probe.durationSec ?? undefined,
         message: 'native',
       })
-      return filePath
+      return { ready: filePath }
     }
 
-    const name = cacheKey(id, stat)
-    const outPath = path.join(cacheDir, name)
+    // A video stream that can be copied skips transcode; audio that can be copied skips audio-encode.
+    const vc = (probe.videoCodec ?? '').toLowerCase()
+    const pf = (probe.pixFmt ?? '').toLowerCase()
+    const desktopVideo = vc === 'h264' && (!pf || pf === 'yuv420p')
+    const videoCompat = caps
+      ? caps.video.includes(vc) && (!pf || pf === 'yuv420p' || (caps.tenBit && pf === 'yuv420p10le'))
+      : desktopVideo
     const srcAudio = (probe.audioCodec ?? '').toLowerCase()
-    const audioCompat = !srcAudio || MP4_AUDIO_CODECS.includes(srcAudio)
+    const audioCodecs = caps?.audio ?? MP4_AUDIO_CODECS
+    const audioCompat = !srcAudio || audioCodecs.includes(srcAudio)
+
+    // A LAN proxy that copies a stream the desktop cannot play (HEVC, AC3...) gets its own file so the two never overwrite each other
+    const stem = cacheKey(id, stat)
+    const lanOnly = !!caps && videoCompat
+      && (!desktopVideo || (audioCompat && !!srcAudio && !MP4_AUDIO_CODECS.includes(srcAudio)))
+    const name = `${stem}${lanOnly ? '_lan' : ''}.mp4`
+
+    // If the video cannot be copied, remux and audio-encode tiers are useless — go straight to transcode
+    // If the audio cannot be copied, remux (-c copy) would be silent, so start at audio-encode
+    const tiers: Tier[] = !videoCompat
+      ? TIERS.filter((t) => t.mode === 'transcode')
+      : audioCompat
+        ? TIERS
+        : TIERS.filter((t) => t.mode !== 'remux')
+
+    // Only LAN player (Quest) encodes replace the original; desktop ones only exist when mpv fails and stay in the cache
+    const replacer = caps ? originalReplacer : null
+    if (replacer) {
+      const encodedPath = path.join(path.dirname(filePath), path.parse(filePath).name + ENCODING_SUFFIX)
+      // A finished encode left by an earlier swap that failed (file was open, and so on): swap without encoding again
+      if (await isFinishedEncode(encodedPath, probe)) {
+        const ready = await replaceOriginal(replacer, id, filePath, encodedPath, probe)
+        readyMap.set(key, ready)
+        onProgress({ id, mode: 'ready', durationSec: probe.durationSec ?? undefined, message: 'cache' })
+        return { ready }
+      }
+      await fs.promises.unlink(encodedPath).catch(() => {})
+      return { outPath: encodedPath, probe, tiers, replacer }
+    }
+
+    const outPath = path.join(cacheDir, name)
 
     // Cache hit (drop an older remux cache that copied audio and went silent, then rebuild it)
     try {
@@ -454,95 +569,281 @@ export function prepareProxy(
       const cachedAudio = s.size > 0 && !audioCompat
         ? ((await probeFile(outPath).catch(() => null))?.audioCodec ?? '').toLowerCase()
         : ''
-      if (s.size > 0 && (!cachedAudio || MP4_AUDIO_CODECS.includes(cachedAudio))) {
-        readyMap.set(id, outPath)
+      if (s.size > 0 && (!cachedAudio || audioCodecs.includes(cachedAudio))) {
+        readyMap.set(key, outPath)
         onProgress({
           id,
           mode: 'ready',
           durationSec: probe.durationSec ?? undefined,
           message: 'cache',
         })
-        return outPath
+        return { ready: outPath }
       }
     } catch { /* missing → create it */ }
 
-    cleanupOtherCachesFor(id, name)
-
-    // Wait for hardware-encoder detection (resolves immediately if it already finished)
-    if (encoderDetectionPromise) {
-      try { await encoderDetectionPromise } catch { /* ignore */ }
-    }
-
-    let lastStderr = ''
-
-    const setCp = (cp: ChildProcessWithoutNullStreams) => {
-      const entry = inFlight.get(id)
-      if (entry) entry.cp = cp
-    }
-
-    // If the video codec is not h264, remux and audio-encode tiers are useless — go straight to transcode
-    // If the audio codec is not in MP4_AUDIO_CODECS, remux (-c copy) would be silent, so start at audio-encode
-    const vc = (probe.videoCodec ?? '').toLowerCase()
-    const videoCompat = vc === 'h264' && (!probe.pixFmt || probe.pixFmt.toLowerCase() === 'yuv420p')
-    const tiersToRun: Tier[] = !videoCompat
-      ? TIERS.filter((t) => t.mode === 'transcode')
-      : audioCompat
-        ? TIERS
-        : TIERS.filter((t) => t.mode !== 'remux')
-
-    for (const tier of tiersToRun) {
-      onProgress({ id, mode: tier.mode, durationSec: probe.durationSec ?? undefined })
-      const r = await runTier(tier, filePath, outPath, probe, onProgress, id, setCp)
-      if (r.ok) {
-        readyMap.set(id, outPath)
-        onProgress({
-          id,
-          mode: 'ready',
-          durationSec: probe.durationSec ?? undefined,
-        })
-        return outPath
-      }
-      lastStderr = r.stderr
-      try { await fs.promises.unlink(outPath) } catch { /* ignore */ }
-    }
-
-    onProgress({ id, mode: 'error', message: 'All ffmpeg tiers failed' })
-    throw new Error(`ffmpeg failed: ${lastStderr.split('\n').slice(-5).join(' | ')}`)
+    cleanupOtherCachesFor(id, [`${stem}.mp4`, `${stem}_lan.mp4`])
+    return { outPath, probe, tiers, replacer: null }
   })()
+}
 
-  const entry: InFlight = {
-    promise,
-    cp: null,
-    cancel: () => {
-      const e = inFlight.get(id)
-      if (e?.cp && !e.cp.killed) {
-        try { e.cp.kill() } catch { /* ignore */ }
-      }
-    },
+// ─────────────────────────────────────────────────────────────────────────────
+// Queue
+// ─────────────────────────────────────────────────────────────────────────────
+function activeJob(key: string): QueueJob | undefined {
+  return jobs.find((j) => j.key === key && (j.status === 'queued' || j.status === 'running'))
+}
+
+/** structural: the queue order or a status changed, so waiting jobs get a new ahead count */
+function queueChanged(structural: boolean): void {
+  if (structural) {
+    let ahead = jobs.filter((j) => j.status === 'running').length
+    for (const j of jobs) {
+      if (j.status !== 'queued') continue
+      for (const cb of j.listeners) cb({ id: j.id, mode: 'queued', ahead })
+      ahead++
+    }
   }
-  inFlight.set(id, entry)
-
-  // The caller receives the failure, so ignore rejection of this cleanup promise (cancelled transcode when the window closes)
-  promise.finally(() => {
-    inFlight.delete(id)
-  }).catch(() => {})
-
-  return promise
+  queueListener?.()
 }
 
-export function cancelProxy(id: number): void {
-  const entry = inFlight.get(id)
-  if (!entry) return
-  try { entry.cancel() } catch { /* ignore */ }
+function emit(job: QueueJob, p: ProxyProgress): void {
+  for (const cb of job.listeners) cb(p)
 }
 
-/** Drop this item's transcode cache when the file is deleted */
+function settle(job: QueueJob, err: Error | null): void {
+  const waiters = job.waiters.splice(0)
+  for (const w of waiters) {
+    if (err) w.reject(err)
+    else w.resolve(job.outPath)
+  }
+}
+
+function pump(): void {
+  if (jobs.some((j) => j.status === 'running')) return
+  const next = jobs.find((j) => j.status === 'queued')
+  if (next) void runJob(next)
+}
+
+async function runJob(job: QueueJob): Promise<void> {
+  const run = ++job.run
+  const live = () => job.run === run && job.status === 'running'
+  job.status = 'running'
+  job.timeSec = undefined
+  job.error = undefined
+  queueChanged(true)
+
+  // Wait for hardware-encoder detection (resolves immediately if it already finished)
+  if (encoderDetectionPromise) {
+    try { await encoderDetectionPromise } catch { /* ignore */ }
+  }
+
+  let lastStderr = ''
+  for (const tier of job.tiers) {
+    if (!live()) break
+    job.mode = tier.mode
+    job.timeSec = undefined
+    emit(job, { id: job.id, mode: tier.mode, durationSec: job.durationSec })
+    queueChanged(false)
+    const r = await runTier(tier, job.filePath, job.outPath, job.probe, (p) => {
+      if (!live()) return
+      job.timeSec = p.timeSec
+      if (p.durationSec) job.durationSec = p.durationSec
+      emit(job, p)
+      queueChanged(false)
+    }, job.id, (cp) => { job.cp = cp }, !!job.replacer)
+    if (job.run !== run) return
+    job.cp = null
+    if (r.ok && live()) {
+      if (job.replacer) {
+        const encodedPath = job.outPath
+        job.outPath = await replaceOriginal(job.replacer, job.id, job.filePath, encodedPath, job.probe)
+        if (job.outPath !== encodedPath) {
+          job.filePath = job.outPath
+          job.fileName = path.basename(job.outPath)
+        }
+      }
+      readyMap.set(job.key, job.outPath)
+      job.status = 'done'
+      emit(job, { id: job.id, mode: 'ready', durationSec: job.durationSec })
+      settle(job, null)
+      queueChanged(true)
+      pump()
+      return
+    }
+    lastStderr = r.stderr
+    try { await fs.promises.unlink(job.outPath) } catch { /* ignore */ }
+    if (job.run !== run) return
+  }
+
+  if (live()) {
+    job.status = 'failed'
+    job.error = `ffmpeg failed: ${lastStderr.split('\n').slice(-5).join(' | ')}`
+    emit(job, { id: job.id, mode: 'error', message: 'All ffmpeg tiers failed' })
+    settle(job, new Error(job.error))
+  }
+  queueChanged(true)
+  pump()
+}
+
+/** The original or a cached proxy, or the queue job for this file (added when missing). priority 'now' moves a waiting job to the front. */
+async function queueProxy(
+  id: number,
+  filePath: string,
+  onProgress: (p: ProxyProgress) => void,
+  caps: PlaybackCaps | undefined,
+  priority: 'now' | 'later',
+): Promise<{ ready: string } | QueueJob> {
+  const key = readyKey(id, !!caps)
+  let job = activeJob(key)
+  if (!job) {
+    let plan = planning.get(key)
+    if (!plan) {
+      plan = planProxy(id, filePath, key, onProgress, caps)
+      planning.set(key, plan)
+      plan.finally(() => planning.delete(key)).catch(() => {})
+    }
+    const r = await plan
+    if ('ready' in r) return r
+    job = activeJob(key)
+    if (!job) {
+      job = {
+        key,
+        id,
+        lan: !!caps,
+        fileName: path.basename(filePath),
+        status: 'queued',
+        mode: r.tiers[0].mode,
+        durationSec: r.probe.durationSec ?? undefined,
+        filePath,
+        outPath: r.outPath,
+        probe: r.probe,
+        tiers: r.tiers,
+        replacer: r.replacer,
+        cp: null,
+        run: 0,
+        listeners: new Set(),
+        waiters: [],
+      }
+      // A retried or finished entry for the same file is replaced by the new job
+      const old = jobs.findIndex((j) => j.key === key)
+      if (old !== -1) jobs.splice(old, 1)
+      jobs.push(job)
+    }
+  }
+
+  if (priority === 'now' && job.status === 'queued') {
+    jobs.splice(jobs.indexOf(job), 1)
+    const firstQueued = jobs.findIndex((j) => j.status === 'queued')
+    jobs.splice(firstQueued === -1 ? jobs.length : firstQueued, 0, job)
+  }
+  queueChanged(true)
+  pump()
+  return job
+}
+
+/**
+ * Get a playable file for this item: the original or a cached proxy right away, otherwise wait for the queued ffmpeg job
+ * (moved ahead of every waiting job, since someone is waiting on screen).
+ */
+export async function prepareProxy(
+  id: number,
+  filePath: string,
+  onProgress: (p: ProxyProgress) => void,
+  options?: { direct?: boolean; caps?: PlaybackCaps },
+): Promise<string> {
+  // Play-only: serve the original with no probe or transcode (the renderer retries the normal path if playback fails)
+  if (options?.direct) {
+    readyMap.set(readyKey(id, !!options.caps), filePath)
+    return filePath
+  }
+
+  const job = await queueProxy(id, filePath, onProgress, options?.caps, 'now')
+  if ('ready' in job) return job.ready
+  if (job.status === 'done') return job.outPath
+  const done = new Promise<string>((resolve, reject) => job.waiters.push({ resolve, reject }))
+  job.listeners.add(onProgress)
+  if (job.status === 'queued') {
+    const ahead = jobs.filter((j) => j.status === 'running').length
+      + jobs.slice(0, jobs.indexOf(job)).filter((j) => j.status === 'queued').length
+    onProgress({ id, mode: 'queued', ahead })
+  }
+  try {
+    return await done
+  } finally {
+    job.listeners.delete(onProgress)
+  }
+}
+
+/** true when the file plays now; otherwise it is appended to the queue (nothing waits on it) */
+export async function enqueueProxy(id: number, filePath: string, caps?: PlaybackCaps): Promise<boolean> {
+  const job = await queueProxy(id, filePath, () => {}, caps, 'later')
+  return 'ready' in job || job.status === 'done'
+}
+
+export function listProxyQueue(): ProxyQueueItem[] {
+  return jobs.map(({ key, id, lan, filePath, fileName, status, mode, timeSec, durationSec, error }) =>
+    ({ key, id, lan, filePath, fileName, status, mode, timeSec, durationSec, error }))
+}
+
+export function onProxyQueueChange(cb: () => void): void {
+  queueListener = cb
+}
+
+export function cancelProxyJob(key: string): void {
+  const job = activeJob(key)
+  if (!job) return
+  job.status = 'cancelled'
+  if (job.cp && !job.cp.killed) {
+    try { job.cp.kill() } catch { /* ignore */ }
+  }
+  settle(job, new Error('cancelled'))
+  queueChanged(true)
+  pump()
+}
+
+export function retryProxyJob(key: string): void {
+  const job = jobs.find((j) => j.key === key)
+  if (!job || (job.status !== 'failed' && job.status !== 'cancelled')) return
+  job.status = 'queued'
+  job.error = undefined
+  job.timeSec = undefined
+  job.mode = job.tiers[0].mode
+  queueChanged(true)
+  pump()
+}
+
+/** Remove one finished entry, or every finished entry when key is omitted */
+export function removeProxyJobs(key?: string): void {
+  for (let i = jobs.length - 1; i >= 0; i--) {
+    const j = jobs[i]
+    if ((key === undefined || j.key === key) && j.status !== 'queued' && j.status !== 'running') jobs.splice(i, 1)
+  }
+  queueChanged(true)
+}
+
+/** Drop this item's queue entries and transcode cache when the file is deleted */
 export function deleteProxyCache(id: number): void {
-  cancelProxy(id)
-  readyMap.delete(id)
-  cleanupOtherCachesFor(id, '')
+  for (const lan of [false, true]) {
+    const key = readyKey(id, lan)
+    cancelProxyJob(key)
+    removeProxyJobs(key)
+    readyMap.delete(key)
+  }
+  cleanupOtherCachesFor(id, [])
 }
 
 export function isFfmpegAvailable(): boolean {
   return !!ffmpegPath && fs.existsSync(ffmpegPath)
+}
+
+export function isProbeAvailable(): boolean {
+  return !!ffprobePath && fs.existsSync(ffprobePath)
+}
+
+/** Full media duration in seconds, or null when ffprobe cannot read it. */
+export function probeDurationSec(filePath: string): Promise<number | null> {
+  return probeFile(filePath).then((probe) => {
+    const dur = probe.durationSec
+    return dur != null && dur > 0 ? dur : null
+  }).catch(() => null)
 }

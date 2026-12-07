@@ -443,6 +443,189 @@ body.scene-body {
   box-shadow: none;
 }
 
+/* ─────── Marker navigation (left of the play controls) ─────── */
+.marker-nav {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.2rem;
+  margin-right: 1.15rem;
+}
+
+.marker-nav .marker-nav-pick {
+  width: auto;
+  padding: 0 0.45rem 0 0.3rem;
+  gap: 0.2rem;
+}
+
+.marker-nav .marker-nav-pick .timeline-icon {
+  width: 20px;
+  height: 20px;
+}
+
+.marker-nav .marker-nav-pick .marker-nav-count + .timeline-icon {
+  margin-left: 0.3rem;
+}
+
+.marker-nav-count {
+  min-width: 1ch;
+  font-size: 0.75rem;
+  color: #94a3b8;
+}
+
+.marker-nav-count.has-selection {
+  color: #facc15;
+  font-weight: 600;
+}
+
+.marker-nav .marker-nav-star-btn {
+  font-size: 1.15rem;
+  color: #94a3b8;
+}
+
+.marker-nav-stars {
+  --star-blank: #475569;
+  --star-mark: #94a3b8;
+  --star-level: #facc15;
+  display: inline-flex;
+  align-items: baseline;
+  gap: 1px;
+  margin: 0 0.2rem;
+  font-size: 1.05rem;
+  line-height: 1;
+  user-select: none;
+  cursor: pointer;
+}
+
+.marker-nav-stars.is-disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+
+.marker-nav-stars.is-preview .marker-nav-star {
+  filter: brightness(1.2);
+}
+
+.marker-nav-stars .marker-nav-star {
+  background: linear-gradient(90deg, var(--l) 50%, var(--r) 50%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+.marker-nav-star {
+  color: #475569;
+}
+
+.marker-nav-star.is-full {
+  color: #facc15;
+}
+
+.marker-nav-star.is-half {
+  background: linear-gradient(90deg, #facc15 50%, #475569 50%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+.marker-nav-dialog {
+  width: 460px;
+}
+
+.marker-nav-dialog .modal-body {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+}
+
+.marker-nav-search {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 0.4rem 0.6rem;
+  background: #111;
+  border: 1px solid #334155;
+  border-radius: 4px;
+  color: #e5e7eb;
+}
+
+.marker-nav-list {
+  max-height: 55vh;
+  overflow-y: auto;
+}
+
+.marker-nav-row {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  padding: 0.3rem 0.5rem;
+  border-radius: 4px;
+  color: #e2e8f0;
+  font-size: 0.85rem;
+  cursor: pointer;
+}
+
+.marker-nav-row:hover {
+  background: #1f2937;
+}
+
+.marker-nav-row[hidden] {
+  display: none;
+}
+
+.marker-nav-thumb {
+  flex: 0 0 28px;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  object-fit: cover;
+  background: #1f2937;
+}
+
+.marker-nav-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.marker-nav-name small {
+  color: #64748b;
+  font-size: 0.72rem;
+}
+
+.marker-nav-row-count {
+  color: #94a3b8;
+  font-size: 0.75rem;
+}
+
+.marker-nav-empty {
+  margin: 0.5rem 0;
+  color: #64748b;
+  font-size: 0.85rem;
+}
+
+.marker-nav-setting {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+}
+
+.marker-nav-setting-label {
+  color: #94a3b8;
+  font-size: 0.78rem;
+}
+
+.marker-nav-option {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  color: #e2e8f0;
+  font-size: 0.85rem;
+  cursor: pointer;
+}
+
 /* Top row is the category counter. Below it, the seek/marker lane and the my-scenes/cut area split 50/50 */
 .scene-timeline {
   --marker-gap: 24px;

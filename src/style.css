@@ -192,6 +192,75 @@ button:hover        { border-color: #646cff; }
 .library-nick        { color: #646cff; font-weight: 700; }
 .library-count       { font-size: 0.82rem; color: #888; margin: 0; margin-left: auto; }
 
+/* ── Conversion queue (header button + modal) ─────────────── */
+.btn-queue {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.25rem 0.65rem;
+  font-size: 0.8rem;
+  background: transparent;
+  color: #bbb;
+  border: 1px solid #444;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.btn-queue:hover { border-color: #646cff; color: #fff; }
+.btn-queue [hidden] { display: none; }
+.btn-queue-spinner {
+  width: 12px;
+  height: 12px;
+  border: 2px solid #444;
+  border-top-color: #646cff;
+  border-radius: 50%;
+  animation: scan-spin 0.8s linear infinite;
+}
+.btn-queue-count {
+  min-width: 1.2rem;
+  padding: 0 0.35rem;
+  border-radius: 999px;
+  background: #646cff;
+  color: #fff;
+  font-size: 0.72rem;
+  line-height: 1.2rem;
+  text-align: center;
+}
+/* .modal-dialog comes later in this file, so the double class is needed to beat its max-width: 480px */
+.modal-dialog.queue-modal-dialog { width: 730px; max-width: calc(100vw - 1.5rem); height: 80vh; max-height: 90vh; }
+.queue-modal-dialog .modal-body { flex: 1; }
+.queue-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border: 1px solid #333;
+  border-radius: 6px;
+  background: #161616;
+}
+.queue-item {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 0.35rem 0.75rem;
+  padding: 0.6rem 0.75rem;
+  border-bottom: 1px solid #2a2a2a;
+  font-size: 0.82rem;
+}
+.queue-item:last-child { border-bottom: none; }
+.queue-item-head { display: flex; align-items: center; gap: 0.5rem; min-width: 0; }
+.queue-item-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #ddd; }
+.queue-item-tag { flex-shrink: 0; padding: 0 0.35rem; border-radius: 4px; background: rgba(100,108,255,.2); color: #a5a9ff; font-size: 0.7rem; }
+.queue-item-status { flex-shrink: 0; color: #888; }
+.queue-item--running .queue-item-status { color: #a5a9ff; }
+.queue-item--done .queue-item-status { color: #4ade80; }
+.queue-item--failed .queue-item-status { color: #f87171; cursor: help; }
+.queue-item-bar { grid-column: 1; height: 4px; border-radius: 2px; background: #2a2a2a; overflow: hidden; }
+.queue-item-bar > span { display: block; height: 100%; width: 0; background: #646cff; transition: width 0.25s linear; }
+.queue-item--done .queue-item-bar > span { background: #4ade80; }
+.queue-item-actions { grid-column: 2; grid-row: 1 / span 2; display: flex; align-items: center; justify-content: flex-end; gap: 0.35rem; }
+.queue-item-actions .btn-secondary,
+.queue-item-actions .btn-danger { flex: none; width: 4.5rem; padding: 0.3rem 0; font-size: 0.78rem; white-space: nowrap; text-align: center; }
+.queue-item-actions [data-queue-action="delete"] { width: 7.5rem; }
+.queue-empty { padding: 1rem; text-align: center; color: #666; font-size: 0.85rem; }
+
 /* ── Toolbar (filter toggles + search) ─────────────────────── */
 .library-toolbar {
   flex-shrink: 0;
@@ -556,6 +625,7 @@ mark.hl {
 .col-filename { width: 28%;     font-size: 0.82rem; }
 .col-path     { width: 28%;     color: #777; font-size: 0.8rem; }
 .col-filesize { width: 6rem;    text-align: right; font-size: 0.8rem; color: #888; }
+.col-duration { width: 5.5rem;  text-align: right; font-size: 0.8rem; color: #888; white-space: nowrap; }
 .col-status   { width: 7.5rem; }
 .col-actions  { width: 5rem;  overflow: visible !important; white-space: nowrap; }
 
@@ -904,8 +974,10 @@ mark.hl {
   font-size: 0.85rem;
   color: #aaa;
 }
-.delete-modal-check {
-  margin-bottom: 0;
+.delete-modal-warn {
+  margin: 0;
+  font-size: 0.82rem;
+  color: #f87171;
 }
 
 .rebuild-warn {

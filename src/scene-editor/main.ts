@@ -133,6 +133,46 @@ app.innerHTML = `
         <span class="timeline-zoom-label" id="timeline-zoom-label">1x</span>
       </div>
       <div class="timeline-controls-center">
+      <div class="marker-nav" role="group" aria-label="Marker navigation">
+        <button type="button" class="btn-secondary timeline-toggle" id="btn-nav-settings" title="Marker navigation settings" aria-label="Marker navigation settings">
+          <span class="timeline-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" class="timeline-svg-icon">
+              <path d="M19.14 12.94c.04-.3.06-.61.06-.94s-.02-.64-.07-.94l2.03-1.58a.49.49 0 0 0 .12-.61l-1.92-3.32a.49.49 0 0 0-.59-.22l-2.39.96a7 7 0 0 0-1.62-.94l-.36-2.54a.48.48 0 0 0-.48-.41h-3.84a.47.47 0 0 0-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96a.48.48 0 0 0-.59.22L2.74 8.87a.47.47 0 0 0 .12.61l2.03 1.58c-.05.3-.09.63-.09.94s.02.64.07.94l-2.03 1.58a.49.49 0 0 0-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32a.48.48 0 0 0-.12-.61zM12 15.6a3.6 3.6 0 1 1 0-7.2 3.6 3.6 0 0 1 0 7.2z"/>
+            </svg>
+          </span>
+        </button>
+        <button type="button" class="btn-secondary timeline-toggle marker-nav-pick" id="btn-nav-filter" title="Actress / My Category filter" aria-label="Actress and My Category filter" disabled>
+          <span class="timeline-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" class="timeline-svg-icon">
+              <path d="M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8zm0 2c-2.67 0-8 1.34-8 4v2h16v-2c0-2.66-5.33-4-8-4z"/>
+            </svg>
+          </span>
+          <span class="marker-nav-count" id="nav-actress-count">0</span>
+          <span class="timeline-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" class="timeline-svg-icon">
+              <path d="M22 11V3h-7v3H9V3H2v8h7V8h2v10h4v3h7v-8h-7v3h-2V8h2v3z"/>
+            </svg>
+          </span>
+          <span class="marker-nav-count" id="nav-category-count">0</span>
+        </button>
+        <button type="button" class="btn-secondary timeline-toggle marker-nav-step" id="btn-nav-prev" title="Previous (navigation history)" aria-label="Previous in navigation history" disabled>
+          <span class="timeline-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" class="timeline-svg-icon">
+              <path d="M15.5 19.1 8.4 12l7.1-7.1 1.4 1.4L11.2 12l5.7 5.7z"/>
+            </svg>
+          </span>
+        </button>
+        <button type="button" class="btn-secondary timeline-toggle marker-nav-star-btn" id="btn-nav-star-prev" title="Nearest lower-rated marker" aria-label="Nearest lower-rated marker" disabled><span class="marker-nav-star" aria-hidden="true">☆</span></button>
+        <span class="marker-nav-stars" id="nav-stars"></span>
+        <button type="button" class="btn-secondary timeline-toggle marker-nav-star-btn" id="btn-nav-star-next" title="Nearest higher-rated marker" aria-label="Nearest higher-rated marker" disabled><span class="marker-nav-star is-half" aria-hidden="true">★</span></button>
+        <button type="button" class="btn-secondary timeline-toggle marker-nav-step" id="btn-nav-next" title="Next marker" aria-label="Next marker" disabled>
+          <span class="timeline-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" class="timeline-svg-icon">
+              <path d="M8.5 4.9 15.6 12l-7.1 7.1-1.4-1.4L12.8 12 7.1 6.3z"/>
+            </svg>
+          </span>
+        </button>
+      </div>
       <button type="button" class="btn-secondary timeline-toggle" id="btn-play-stop" title="Play (Space, Numpad 0)" aria-label="Play" aria-pressed="false">
         <span class="timeline-icon" id="icon-play-stop" aria-hidden="true">
           <svg viewBox="0 0 24 24" class="timeline-svg-icon timeline-svg-icon--play">
@@ -271,6 +311,15 @@ const iconMute       = document.getElementById('icon-mute')!
 const volumeSlider   = document.getElementById('volume-slider') as HTMLInputElement
 const previewMainEl  = document.querySelector('.preview--main') as HTMLElement
 const previewAudioEl = document.getElementById('preview-audio') as HTMLElement
+const btnNavSettings = document.getElementById('btn-nav-settings') as HTMLButtonElement
+const btnNavFilter = document.getElementById('btn-nav-filter') as HTMLButtonElement
+const btnNavPrev = document.getElementById('btn-nav-prev') as HTMLButtonElement
+const btnNavStarPrev = document.getElementById('btn-nav-star-prev') as HTMLButtonElement
+const btnNavStarNext = document.getElementById('btn-nav-star-next') as HTMLButtonElement
+const btnNavNext = document.getElementById('btn-nav-next') as HTMLButtonElement
+const navActressCountEl = document.getElementById('nav-actress-count')!
+const navCategoryCountEl = document.getElementById('nav-category-count')!
+const navStarsEl = document.getElementById('nav-stars')!
 
 // Set the video src only after the proxy is ready.
 
@@ -288,6 +337,52 @@ const markerRatings = new Map<number, number>()
 /** mr_no → rating. Draw the badge from this even if it drifts from the timeline key. */
 const markerRatingByNo = new Map<number, number>()
 let markerBusy = false
+
+/** Marker navigation — every marker I own whose file is in the local library */
+type NavMarker = { mr_no: number; mv_no: number; file_id: number; ms: number; rating: number; actresses: number[]; categories: number[] }
+type NavActress = { ac_no: number; name: string; name_ja: string; thumb: string; count: number }
+type NavCategory = { ct_no: number; name: string; depth: number }
+type NavPrefs = {
+  settings: { actress: 'same' | 'random'; movie: 'same' | 'random'; categoryOp: 'and' | 'or' }
+  actresses: number[]
+  categories: number[]
+  /** Filter rating in half stars (0 = every marker) */
+  minRating: number
+}
+type NavEntry = { mr_no: number; file_id: number; ms: number }
+/** Filters and settings survive app restarts. History lives per window and survives the reload that switches files. */
+const NAV_PREFS_KEY = 'penijoy-marker-nav'
+const NAV_HISTORY_KEY = 'penijoy-marker-nav-history'
+const NAV_DISPLAY_KEY = 'penijoy-marker-nav-display'
+const NAV_HISTORY_MAX = 500
+const navPrefs = loadNavPrefs()
+const navHistory = loadNavHistory()
+let navMarkers: NavMarker[] = []
+let navFileMarkers: NavMarker[] = []
+let navActresses: NavActress[] = []
+let navCategories: NavCategory[] = []
+let navPoolCount = 0
+let navLoaded = false
+let navBusy = false
+let navReloadTimer: ReturnType<typeof setTimeout> | null = null
+let navStarsKey = ''
+/** Marker opened from the web — its cast and My Category become the filters once navigation data loads */
+let navPendingMrNo = Math.max(0, parseInt(params.get('navMr') ?? '', 10) || 0)
+type NavFilter = { actresses: number[]; categories: number[]; categoryOp: 'and' | 'or' }
+/** Filters from web MY MARKER "PLAY MARKERS" — used instead of the opened marker's own cast/category/rating */
+let navPendingFilter = parseNavFilter(params.get('navFilter'))
+
+function parseNavFilter(raw: unknown): NavFilter | null {
+  let v = raw
+  if (typeof v === 'string') {
+    try { v = JSON.parse(v) } catch { return null }
+  }
+  if (!v || typeof v !== 'object') return null
+  const f = v as Partial<NavFilter>
+  const ids = (a: unknown) => (Array.isArray(a) ? a : []).map((n) => Math.round(Number(n))).filter((n) => n > 0)
+  return { actresses: ids(f.actresses), categories: ids(f.categories), categoryOp: f.categoryOp === 'and' ? 'and' : 'or' }
+}
+
 let persistTimer: ReturnType<typeof setTimeout> | null = null
 let editorStateLoaded = false
 let sidePreviewsVisible = true
@@ -444,6 +539,10 @@ function onMediaReady(nextDuration: number) {
   if (!(nextDuration > 0) || mediaReady) return
   mediaReady = true
   duration = nextDuration
+  void window.ipcRenderer.invoke('penijoy-library-remember-duration', {
+    id,
+    durationSec: Math.floor(nextDuration),
+  })
   initCutRange()
   applyHandoffCutRange()
   timelineZoom = 1
@@ -863,8 +962,10 @@ function markerNoAt(t: number): number | null {
 
 function renderMarkerControls(time?: number) {
   const t = time !== undefined ? time : playheadTime()
-  const onMarker = markerIndexNear(t) >= 0
-  const mrNo = onMarker ? markerNoAt(t) : null
+  const currentIdx = markerIndexNear(t)
+  const onMarker = currentIdx >= 0
+  const current = onMarker ? markers[currentIdx]! : null
+  const catCount = current != null ? (markerCats.get(markerKey(current)) ?? 0) : 0
   btnMarkerToggle.classList.toggle('is-active', onMarker)
   btnMarkerToggle.title = onMarker ? 'Remove marker (Numpad 5)' : 'Add marker (Numpad 5)'
   btnMarkerToggle.setAttribute('aria-label', onMarker ? 'Remove marker' : 'Add marker')
@@ -872,17 +973,16 @@ function renderMarkerControls(time?: number) {
   btnMarkerPrev.disabled = markerNavTarget('prev', t) == null
   btnMarkerNext.disabled = markerNavTarget('next', t) == null
   btnMarkerCategory.disabled = false
-  btnMarkerCategory.classList.toggle('is-active', mrNo != null)
+  btnMarkerCategory.classList.toggle('is-active', catCount > 0)
   btnMarkerCategory.title = 'My Category (Numpad .)'
   btnMarkerCategory.setAttribute('aria-label', 'My Category')
-  const currentIdx = markerIndexNear(t)
-  const current = currentIdx >= 0 ? markers[currentIdx]! : null
   const nodes = timelineMarkersEl.children
   for (let i = 0; i < nodes.length; i++) {
     const el = nodes[i] as HTMLElement
     const mt = Number(el.dataset.t)
     el.classList.toggle('is-current', current != null && Number.isFinite(mt) && Math.abs(mt - current) <= MARKER_EPS)
   }
+  renderMarkerNav()
 }
 
 function shrinkDataUrl(dataUrl: string, maxW: number): Promise<string> {
@@ -1087,10 +1187,12 @@ async function toggleMarkerAt(t: number) {
       markerCats.delete(ms)
       markerRatings.delete(ms)
       scheduleCategoryPlayheadSync(true, true)
+      scheduleMarkerNavReload()
       showToast('Marker removed')
     } else if (!markers.some((m) => Math.abs(m - r.timeSec) <= MARKER_EPS)) {
       markers.push(r.timeSec)
       markers.sort((a, b) => a - b)
+      scheduleMarkerNavReload()
       if (typeof r.mr_no === 'number' && r.mr_no > 0) {
         const addedMs = Math.round(r.timeSec * 1000)
         markerNos.set(addedMs, r.mr_no)
@@ -1707,6 +1809,516 @@ function navigateMarkerByButton(direction: 'prev' | 'next') {
 }
 btnMarkerPrev.addEventListener('click', () => { navigateMarkerByButton('prev') })
 btnMarkerNext.addEventListener('click', () => { navigateMarkerByButton('next') })
+
+// ── Marker navigation ────────────────────────────────────────────────────────
+function loadNavPrefs(): NavPrefs {
+  const prefs: NavPrefs = {
+    settings: { actress: 'same', movie: 'same', categoryOp: 'and' },
+    actresses: [],
+    categories: [],
+    minRating: 0,
+  }
+  try {
+    const saved = JSON.parse(localStorage.getItem(NAV_PREFS_KEY) ?? 'null') as Partial<NavPrefs> | null
+    if (!saved) return prefs
+    if (saved.settings?.actress === 'random') prefs.settings.actress = 'random'
+    if (saved.settings?.movie === 'random') prefs.settings.movie = 'random'
+    if (saved.settings?.categoryOp === 'or') prefs.settings.categoryOp = 'or'
+    prefs.actresses = (saved.actresses ?? []).map(Number).filter((n) => n > 0)
+    prefs.categories = (saved.categories ?? []).map(Number).filter((n) => n > 0)
+    // The rating level starts at 0 on play; only a marker navigation file swap carries it over
+    if (params.get('navSwap') === '1') prefs.minRating = clamp(Math.round(Number(saved.minRating) || 0), 0, 10)
+  } catch { /* keep defaults */ }
+  return prefs
+}
+
+function saveNavPrefs() {
+  localStorage.setItem(NAV_PREFS_KEY, JSON.stringify(navPrefs))
+}
+
+function loadNavHistory(): { entries: NavEntry[]; cursor: number; visited: number[] } {
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(NAV_HISTORY_KEY) ?? 'null') as { entries?: NavEntry[]; cursor?: number; visited?: number[] } | null
+    if (saved && Array.isArray(saved.entries) && saved.entries.length) {
+      return {
+        entries: saved.entries,
+        cursor: clamp(Math.round(Number(saved.cursor) || 0), 0, saved.entries.length - 1),
+        visited: Array.isArray(saved.visited) ? saved.visited : [],
+      }
+    }
+  } catch { /* start a new history */ }
+  return { entries: [], cursor: -1, visited: [] }
+}
+
+function saveNavHistory() {
+  sessionStorage.setItem(NAV_HISTORY_KEY, JSON.stringify(navHistory))
+}
+
+async function loadMarkerNav() {
+  const r = await window.ipcRenderer.invoke('penijoy-marker-nav-load').catch(() => null) as
+    | {
+      ok: true
+      markers: { mr_no: number; mv_no: number; file_id: number; mr_time_ms: number; user_rating: number; actresses: number[]; categories: number[] }[]
+      actresses: NavActress[]
+      categories: NavCategory[]
+    }
+    | { ok: false; error?: string }
+    | null
+  if (!r?.ok) {
+    if (!navLoaded) showToast(r?.error ? `Marker navigation: ${r.error}` : 'Could not load marker navigation')
+    return
+  }
+  navMarkers = r.markers.map((m) => ({
+    mr_no: m.mr_no,
+    mv_no: m.mv_no,
+    file_id: m.file_id,
+    ms: m.mr_time_ms,
+    rating: m.user_rating,
+    actresses: m.actresses,
+    categories: m.categories,
+  }))
+  navFileMarkers = navMarkers.filter((m) => m.file_id === id)
+  navActresses = r.actresses
+  navCategories = r.categories
+  const actressIds = new Set(navActresses.map((a) => a.ac_no))
+  const categoryIds = new Set(navCategories.map((c) => c.ct_no))
+  navPrefs.actresses = navPrefs.actresses.filter((n) => actressIds.has(n))
+  navPrefs.categories = navPrefs.categories.filter((n) => categoryIds.has(n))
+  navLoaded = true
+  applyNavPendingMarker()
+  refreshNavPool()
+}
+
+function applyNavPendingMarker() {
+  if (!navPendingMrNo || !navLoaded) return
+  const marker = navMarkers.find((m) => m.mr_no === navPendingMrNo)
+  const filter = navPendingFilter
+  navPendingMrNo = 0
+  navPendingFilter = null
+  if (!marker) return
+  if (filter) {
+    navPrefs.actresses = filter.actresses
+    navPrefs.categories = filter.categories
+    navPrefs.settings.categoryOp = filter.categoryOp
+    navPrefs.minRating = 0
+    navHistory.visited = []
+  } else {
+    navPrefs.actresses = [...marker.actresses]
+    navPrefs.categories = [...marker.categories]
+    navPrefs.minRating = marker.rating
+  }
+  // 별 표시는 히스토리의 현재 마커를 보므로, 이 마커를 현재 위치로 둔다
+  navHistory.entries.splice(Math.max(0, navHistory.cursor + 1))
+  const last = navHistory.entries[navHistory.entries.length - 1]
+  if (!last || last.mr_no !== marker.mr_no) {
+    navHistory.entries.push({ mr_no: marker.mr_no, file_id: marker.file_id, ms: marker.ms })
+    navHistory.visited.push(marker.mr_no)
+    if (navHistory.entries.length > NAV_HISTORY_MAX) navHistory.entries.splice(0, navHistory.entries.length - NAV_HISTORY_MAX)
+  }
+  navHistory.cursor = navHistory.entries.length - 1
+  saveNavHistory()
+  refreshNavPool()
+}
+
+/** Reload after marker, category or cast changes made elsewhere */
+function scheduleMarkerNavReload() {
+  if (navReloadTimer) clearTimeout(navReloadTimer)
+  navReloadTimer = setTimeout(() => {
+    navReloadTimer = null
+    void loadMarkerNav()
+  }, 1500)
+}
+
+function navMatches(m: NavMarker, minRating: number): boolean {
+  if (minRating > 0 && m.rating < minRating) return false
+  if (navPrefs.actresses.length && !m.actresses.some((a) => navPrefs.actresses.includes(a))) return false
+  const cats = navPrefs.categories
+  if (!cats.length) return true
+  return navPrefs.settings.categoryOp === 'and'
+    ? cats.every((c) => m.categories.includes(c))
+    : cats.some((c) => m.categories.includes(c))
+}
+
+function refreshNavPool() {
+  navPoolCount = navMarkers.filter((m) => navMatches(m, navPrefs.minRating)).length
+  saveNavPrefs()
+  renderMarkerNav()
+}
+
+/** Navigation marker of this file under the playhead (within the same-marker tolerance) */
+function navMarkerAtPlayhead(): NavMarker | null {
+  const t = playheadTime() * 1000
+  let best: NavMarker | null = null
+  let bestDist = Infinity
+  for (const m of navFileMarkers) {
+    const d = Math.abs(m.ms - t)
+    if (d <= markerEpsSec * 1000 && d < bestDist) {
+      best = m
+      bestDist = d
+    }
+  }
+  return best
+}
+
+/** Stars kept on screen while a file switch reloads the page and the marker list is not back yet. */
+function heldNavDisplay(): number | null {
+  const raw = sessionStorage.getItem(NAV_DISPLAY_KEY)
+  const n = Number(raw)
+  return raw && Number.isFinite(n) ? Math.max(0, Math.min(10, Math.round(n))) : null
+}
+
+/** Rating of the marker navigation last moved to (this file only), or null. The playhead does not change it. */
+function navMarkRating(): number | null {
+  const entry = navHistory.entries[navHistory.cursor]
+  const marker = entry && entry.file_id === id ? navMarkers.find((m) => m.mr_no === entry.mr_no) : undefined
+  if (marker) return marker.rating
+  if (!navLoaded) return heldNavDisplay()
+  return null
+}
+
+/** Base rating for ★+ / ★−: the marker's own rating, otherwise the filter rating */
+function navDisplayRating(): number {
+  return navMarkRating() ?? navPrefs.minRating
+}
+
+function navRatingLabel(rating: number): string {
+  return `${rating / 2} star${rating === 2 ? '' : 's'}`
+}
+
+function renderMarkerNav() {
+  const ready = navLoaded && !navBusy
+  const display = navDisplayRating()
+  const atEnd = navHistory.cursor >= navHistory.entries.length - 1
+  btnNavFilter.disabled = !ready
+  btnNavPrev.disabled = !ready || navHistory.cursor <= 0
+  btnNavStarPrev.disabled = !ready || navStarTarget(-1) === null
+  btnNavNext.disabled = !ready || (navPoolCount === 0 && atEnd)
+  btnNavStarNext.disabled = !ready || navStarTarget(1) === null
+  navActressCountEl.textContent = String(navPrefs.actresses.length)
+  navCategoryCountEl.textContent = String(navPrefs.categories.length)
+  navActressCountEl.classList.toggle('has-selection', navPrefs.actresses.length > 0)
+  navCategoryCountEl.classList.toggle('has-selection', navPrefs.categories.length > 0)
+
+  navStarsEl.classList.toggle('is-disabled', !ready)
+  navStarsEl.title = `${navRatingLabel(display)} · filter ${navPrefs.minRating > 0 ? `${navRatingLabel(navPrefs.minRating)} or higher` : 'all ratings'} · ${navPoolCount} markers · click to set the filter rating`
+  const mark = navMarkRating()
+  const key = `${navPrefs.minRating}:${mark ?? ''}`
+  if (key === navStarsKey || navStarsEl.classList.contains('is-preview')) return
+  navStarsKey = key
+  sessionStorage.setItem(NAV_DISPLAY_KEY, mark === null ? '' : String(mark))
+  paintNavStars(navPrefs.minRating, mark)
+}
+
+/** level (the filter rating being played) in the level color over mark (the marker's own rating) in a dimmer color, per half star */
+function paintNavStars(level: number, mark: number | null = null) {
+  const half = (n: number) => n < level ? 'var(--star-level)' : mark !== null && n < mark ? 'var(--star-mark)' : 'var(--star-blank)'
+  let html = ''
+  for (let i = 0; i < 5; i++) {
+    html += `<span class="marker-nav-star" style="--l: ${half(i * 2)}; --r: ${half(i * 2 + 1)}">★</span>`
+  }
+  navStarsEl.innerHTML = html
+}
+
+/** Star strip position → 0–10 (half stars), the same split as the web rating widget */
+function navStarsValueAt(clientX: number): number {
+  const rect = navStarsEl.getBoundingClientRect()
+  if (!rect.width) return 0
+  const ratio = (clientX - rect.left) / rect.width
+  if (ratio <= 0) return 0
+  if (ratio >= 1) return 10
+  return Math.min(10, Math.max(0, Math.floor(ratio * 11)))
+}
+
+/** Clicked star rating becomes the filter rating, then next runs with it (forward history is dropped). */
+async function setNavFilterRating(rating: number) {
+  if (!navLoaded || navBusy) return
+  if (rating > 0 && !navMarkers.some((m) => navMatches(m, rating))) {
+    showToast(`No markers rated ${navRatingLabel(rating)} or higher`)
+    return
+  }
+  navPrefs.minRating = rating
+  navHistory.entries.splice(navHistory.cursor + 1)
+  saveNavHistory()
+  refreshNavPool()
+  await navNext()
+}
+
+/** Nearest rating above (+1) or below (-1) the shown stars that has a marker matching the actress/category filters */
+function navStarTarget(dir: 1 | -1): number | null {
+  const base = navDisplayRating()
+  const ratings = navMarkers
+    .filter((m) => (dir > 0 ? m.rating > base : m.rating < base) && navMatches(m, 0))
+    .map((m) => m.rating)
+  if (!ratings.length) return null
+  return dir > 0 ? Math.min(...ratings) : Math.max(...ratings)
+}
+
+/** Pick the next unvisited marker: closest rating, then same actress, then same title, then time order. onlyRating limits it to one rating. */
+function pickNavCandidate(minRating: number, onlyRating?: number): { marker: NavMarker; looped: boolean } | null {
+  const pool = navMarkers.filter((m) => navMatches(m, minRating) && (onlyRating === undefined || m.rating === onlyRating))
+  if (!pool.length) return null
+  const ref = navMarkerAtPlayhead()
+  const visited = new Set(navHistory.visited)
+  let looped = false
+  let cands = pool.filter((m) => !visited.has(m.mr_no))
+  if (!cands.length) {
+    looped = true
+    navHistory.visited = []
+    cands = pool.filter((m) => m.mr_no !== ref?.mr_no)
+    if (!cands.length) cands = pool
+  }
+  if (minRating > 0) {
+    const closest = Math.min(...cands.map((m) => m.rating))
+    cands = cands.filter((m) => m.rating === closest)
+  }
+  if (navPrefs.settings.actress === 'same' && ref?.actresses.length) {
+    const same = cands.filter((m) => m.actresses.some((a) => ref.actresses.includes(a)))
+    if (same.length) cands = same
+  }
+  const fileIds = [...new Set(cands.map((m) => m.file_id))]
+  let fileId = fileIds[Math.floor(Math.random() * fileIds.length)]!
+  if (navPrefs.settings.movie === 'same') {
+    const sameTitle = cands.filter((m) => movieNo > 0 && m.mv_no === movieNo)
+    if (fileIds.includes(id)) fileId = id
+    else if (sameTitle.length) fileId = sameTitle[0]!.file_id
+  }
+  const inFile = cands.filter((m) => m.file_id === fileId).sort((a, b) => a.ms - b.ms)
+  let marker = inFile[0]!
+  if (fileId === id) {
+    const t = playheadTime() * 1000 + MARKER_EPS * 1000
+    marker = inFile.find((m) => m.ms > t) ?? marker
+  }
+  return { marker, looped }
+}
+
+async function navGoTo(entry: NavEntry): Promise<boolean> {
+  saveNavHistory()
+  if (entry.file_id === id) {
+    seekMain(entry.ms / 1000)
+    renderMarkerNav()
+    return true
+  }
+  navBusy = true
+  renderMarkerNav()
+  const r = await window.ipcRenderer.invoke('penijoy-scene-editor-swap', {
+    id: entry.file_id,
+    startSec: entry.ms / 1000,
+    playOnly: playOnlyMode,
+  }).catch(() => null) as { ok: boolean; error?: string } | null
+  if (r?.ok) return true
+  navBusy = false
+  renderMarkerNav()
+  showToast(r?.error ?? 'Could not open the file')
+  return false
+}
+
+async function navNext() {
+  if (!navLoaded || navBusy) return
+  if (navHistory.cursor < navHistory.entries.length - 1) {
+    navHistory.cursor++
+    if (!await navGoTo(navHistory.entries[navHistory.cursor]!)) navHistory.cursor--
+    return
+  }
+  const picked = pickNavCandidate(navPrefs.minRating)
+  if (!picked) {
+    showToast('No markers match the filters')
+    return
+  }
+  await navMoveToCandidate(picked)
+}
+
+/** ★+ / ★−: jump straight to the nearest higher / lower rating (skipping empty ones) and make it the filter rating. Forward history is dropped. */
+async function navStar(dir: 1 | -1) {
+  if (!navLoaded || navBusy) return
+  const target = navStarTarget(dir)
+  const picked = target === null ? null : pickNavCandidate(target, target)
+  if (target === null || !picked) {
+    showToast(dir > 0 ? 'No higher-rated markers' : 'No lower-rated markers')
+    renderMarkerNav()
+    return
+  }
+  navPrefs.minRating = target
+  navHistory.entries.splice(navHistory.cursor + 1)
+  refreshNavPool()
+  await navMoveToCandidate(picked)
+}
+
+async function navMoveToCandidate(picked: { marker: NavMarker; looped: boolean }) {
+  if (!navHistory.entries.length) {
+    const ref = navMarkerAtPlayhead()
+    navHistory.entries.push({ mr_no: ref?.mr_no ?? 0, file_id: id, ms: Math.round(playheadTime() * 1000) })
+    if (ref) navHistory.visited.push(ref.mr_no)
+  }
+  const { marker } = picked
+  navHistory.entries.push({ mr_no: marker.mr_no, file_id: marker.file_id, ms: marker.ms })
+  navHistory.visited.push(marker.mr_no)
+  if (navHistory.entries.length > NAV_HISTORY_MAX) navHistory.entries.splice(0, navHistory.entries.length - NAV_HISTORY_MAX)
+  navHistory.cursor = navHistory.entries.length - 1
+  if (picked.looped) showToast('Visited every matching marker — starting a new round')
+  if (!await navGoTo(navHistory.entries[navHistory.cursor]!)) {
+    navHistory.entries.pop()
+    navHistory.cursor = navHistory.entries.length - 1
+    saveNavHistory()
+  }
+}
+
+async function navPrev() {
+  if (!navLoaded || navBusy) return
+  if (navHistory.cursor <= 0) {
+    showToast('This is the first position')
+    return
+  }
+  navHistory.cursor--
+  if (!await navGoTo(navHistory.entries[navHistory.cursor]!)) navHistory.cursor++
+}
+
+function closeNavModal(overlay: HTMLElement, onKey: (e: KeyboardEvent) => void) {
+  window.removeEventListener('keydown', onKey, true)
+  overlay.remove()
+  focusAppShell()
+}
+
+function openNavModal(title: string, bodyHtml: string, onApply: (overlay: HTMLElement) => void, onClear?: (overlay: HTMLElement) => void) {
+  if (document.querySelector('.modal-overlay')) return
+  const overlay = document.createElement('div')
+  overlay.className = 'modal-overlay'
+  overlay.innerHTML = `
+    <div class="modal-dialog marker-nav-dialog">
+      <div class="modal-header"><h2>${escape(title)}</h2></div>
+      <div class="modal-body">${bodyHtml}</div>
+      <div class="modal-footer">
+        ${onClear ? '<button type="button" class="btn-secondary marker-nav-clear">Clear</button>' : ''}
+        <button type="button" class="btn-secondary marker-nav-cancel">Cancel</button>
+        <button type="button" class="btn-primary marker-nav-apply">Apply</button>
+      </div>
+    </div>
+  `
+  const onKey = (e: KeyboardEvent) => {
+    if (e.key !== 'Escape') return
+    e.preventDefault()
+    closeNavModal(overlay, onKey)
+  }
+  document.body.appendChild(overlay)
+  window.addEventListener('keydown', onKey, true)
+  overlay.addEventListener('click', (e) => { if (e.target === overlay) closeNavModal(overlay, onKey) })
+  overlay.querySelector('.marker-nav-cancel')!.addEventListener('click', () => closeNavModal(overlay, onKey))
+  overlay.querySelector('.marker-nav-clear')?.addEventListener('click', () => onClear?.(overlay))
+  overlay.querySelector('.marker-nav-apply')!.addEventListener('click', () => {
+    onApply(overlay)
+    closeNavModal(overlay, onKey)
+    refreshNavPool()
+  })
+  const search = overlay.querySelector<HTMLInputElement>('.marker-nav-search')
+  search?.addEventListener('input', () => {
+    const q = search.value.trim().toLowerCase()
+    for (const row of overlay.querySelectorAll<HTMLElement>('.marker-nav-row')) {
+      row.hidden = q !== '' && !(row.dataset.search ?? '').includes(q)
+    }
+  })
+  search?.focus()
+}
+
+function openNavSettings() {
+  const s = navPrefs.settings
+  const radio = (name: string, value: string, label: string, on: boolean) =>
+    `<label class="marker-nav-option"><input type="radio" name="${name}" value="${value}"${on ? ' checked' : ''}> ${label}</label>`
+  openNavModal(
+    'Marker navigation',
+    `<div class="marker-nav-setting">
+       <div class="marker-nav-setting-label">Next marker — actress</div>
+       ${radio('nav-actress', 'same', 'Same actress first', s.actress === 'same')}
+       ${radio('nav-actress', 'random', 'Random', s.actress === 'random')}
+     </div>
+     <div class="marker-nav-setting">
+       <div class="marker-nav-setting-label">Next marker — title</div>
+       ${radio('nav-movie', 'same', 'Same title first', s.movie === 'same')}
+       ${radio('nav-movie', 'random', 'Random', s.movie === 'random')}
+     </div>
+     <div class="marker-nav-setting">
+       <div class="marker-nav-setting-label">Category filter</div>
+       ${radio('nav-cat-op', 'and', 'AND (all selected)', s.categoryOp === 'and')}
+       ${radio('nav-cat-op', 'or', 'OR (any selected)', s.categoryOp === 'or')}
+     </div>`,
+    (overlay) => {
+      const value = (name: string) => overlay.querySelector<HTMLInputElement>(`input[name="${name}"]:checked`)?.value
+      s.actress = value('nav-actress') === 'random' ? 'random' : 'same'
+      s.movie = value('nav-movie') === 'random' ? 'random' : 'same'
+      s.categoryOp = value('nav-cat-op') === 'or' ? 'or' : 'and'
+    },
+  )
+}
+
+for (const btn of [btnNavSettings, btnNavFilter, btnNavPrev, btnNavStarPrev, btnNavStarNext, btnNavNext]) {
+  btn.addEventListener('mousedown', (e) => { e.preventDefault() })
+}
+btnNavSettings.addEventListener('click', openNavSettings)
+// 선택기에서 연산자를 누를 때마다 설정에 저장되므로 APPLY 의 변경 판단은 연 시점 값과 비교한다
+let navPickerOpenOp = navPrefs.settings.categoryOp
+btnNavFilter.addEventListener('click', () => {
+  navPickerOpenOp = navPrefs.settings.categoryOp
+  void window.ipcRenderer.invoke('penijoy-open-marker-nav-picker', {
+    actresses: navPrefs.actresses,
+    categories: navPrefs.categories,
+    categoryOp: navPrefs.settings.categoryOp,
+  })
+})
+window.ipcRenderer.on('scene-editor-nav-picker', (_event, p: { actresses?: number[]; categories?: number[]; categoryOp?: string }) => {
+  const ids = (v: unknown) => (Array.isArray(v) ? v : []).map((n) => Math.round(Number(n))).filter((n) => n > 0)
+  const sameIds = (a: number[], b: number[]) => a.length === b.length && a.every((n) => b.includes(n))
+  const actresses = ids(p?.actresses)
+  const categories = ids(p?.categories)
+  const categoryOp = p?.categoryOp === 'or' ? 'or' : 'and'
+  const changed = !sameIds(actresses, navPrefs.actresses) || !sameIds(categories, navPrefs.categories)
+    || (categories.length > 1 && categoryOp !== navPickerOpenOp)
+  navPrefs.actresses = actresses
+  navPrefs.categories = categories
+  navPrefs.settings.categoryOp = categoryOp
+  if (changed) {
+    // 앞쪽 히스토리는 이전 조건으로 고른 것이라 버리고 새 조건으로 고른다
+    navHistory.entries.splice(navHistory.cursor + 1)
+    saveNavHistory()
+  }
+  refreshNavPool()
+  if (changed) void navNext()
+  // 선택기 창에서 카테고리를 추가·편집했을 수 있다
+  scheduleMarkerNavReload()
+})
+window.ipcRenderer.on('scene-editor-nav-op', (_event, op: string) => {
+  navPrefs.settings.categoryOp = op === 'or' ? 'or' : 'and'
+  refreshNavPool()
+})
+navStarsEl.addEventListener('mousedown', (e) => { e.preventDefault() })
+// The mpv video is a native child window: the page gets no mouseleave when the pointer jumps onto it, so poll the real cursor while previewing
+let navPreviewTimer: ReturnType<typeof setInterval> | null = null
+function endNavStarsPreview() {
+  if (navPreviewTimer) clearInterval(navPreviewTimer)
+  navPreviewTimer = null
+  navStarsEl.classList.remove('is-preview')
+  navStarsKey = ''
+  renderMarkerNav()
+}
+navStarsEl.addEventListener('mousemove', (e) => {
+  if (!navLoaded || navBusy) return
+  navStarsEl.classList.add('is-preview')
+  paintNavStars(navStarsValueAt(e.clientX))
+  navPreviewTimer ??= setInterval(async () => {
+    const p = await window.ipcRenderer.invoke('penijoy-cursor-client-point').catch(() => null) as { x: number; y: number } | null
+    if (!navPreviewTimer) return
+    const r = navStarsEl.getBoundingClientRect()
+    if (!p || p.x < r.left || p.x > r.right || p.y < r.top || p.y > r.bottom) endNavStarsPreview()
+  }, 150)
+})
+navStarsEl.addEventListener('mouseleave', endNavStarsPreview)
+navStarsEl.addEventListener('click', (e) => {
+  if (!navLoaded || navBusy) return
+  const rating = navStarsValueAt(e.clientX)
+  endNavStarsPreview()
+  void setNavFilterRating(rating)
+})
+btnNavPrev.addEventListener('click', () => { void navPrev() })
+btnNavStarPrev.addEventListener('click', () => { void navStar(-1) })
+btnNavStarNext.addEventListener('click', () => { void navStar(1) })
+btnNavNext.addEventListener('click', () => { void navNext() })
 
 cutAreaEl.addEventListener('mousedown', (e) => {
   e.preventDefault()
@@ -4365,14 +4977,16 @@ function showToast(msg: string) {
 // ── Proxy preparation ────────────────────────────────────────────────────────
 type ProxyProgress = {
   id: number
-  mode: 'probe' | 'remux' | 'audio-encode' | 'transcode' | 'ready' | 'error'
+  mode: 'probe' | 'queued' | 'remux' | 'audio-encode' | 'transcode' | 'ready' | 'error'
   timeSec?: number
   durationSec?: number
+  ahead?: number
   message?: string
 }
 
 const modeLabels: Record<ProxyProgress['mode'], string> = {
   'probe':        'Analyzing media…',
+  'queued':       'Waiting in the conversion queue',
   'remux':        'Fast remux (no re-encoding)',
   'audio-encode': 'Re-encoding audio',
   'transcode':    'Transcoding video (H.264)',
@@ -4384,6 +4998,7 @@ function setPrepProgress(p: ProxyProgress) {
   prepTitle.textContent = p.mode === 'error' ? 'Failed to prepare video' : 'Preparing video…'
   const label = modeLabels[p.mode] ?? p.mode
   let sub = label
+  if (p.mode === 'queued' && p.ahead) sub += ` — ${p.ahead} ahead`
   if (p.timeSec != null) {
     const done = fmt(p.timeSec)
     if (p.durationSec) sub += ` — ${done} / ${fmt(p.durationSec)}`
@@ -4414,8 +5029,17 @@ window.ipcRenderer.on('scene-proxy-progress', (_event, p: ProxyProgress) => {
   setPrepProgress(p)
 })
 
-window.ipcRenderer.on('scene-editor-play-only', (_event, p?: { startSec?: number | null; endSec?: number | null }) => {
+window.ipcRenderer.on('scene-editor-play-only', (_event, p?: { startSec?: number | null; endSec?: number | null; navMrNo?: number; navFilter?: unknown }) => {
   enterPlayOnlyMode()
+  const navMrNo = Math.round(Number(p?.navMrNo))
+  if (navMrNo > 0) {
+    navPendingMrNo = navMrNo
+    navPendingFilter = parseNavFilter(p?.navFilter)
+    applyNavPendingMarker()
+  } else if (navPrefs.minRating) {
+    navPrefs.minRating = 0
+    refreshNavPool()
+  }
   const startSec = Number(p?.startSec)
   const endSec = Number(p?.endSec)
   const stopAt = Number.isFinite(endSec) && endSec > 0 ? endSec : null
@@ -4443,6 +5067,7 @@ window.ipcRenderer.on('scene-editor-marker-category-count', (_event, p: { mrNo?:
     changed = true
   }
   if (changed) renderMarkers()
+  scheduleMarkerNavReload()
 })
 
 window.ipcRenderer.on('scene-editor-marker-upsert', (_event, p: { timeSec?: number; mr_no?: number }) => {
@@ -4458,6 +5083,7 @@ window.ipcRenderer.on('scene-editor-marker-upsert', (_event, p: { timeSec?: numb
   if (!markerCats.has(ms)) markerCats.set(ms, 0)
   if (!markerRatings.has(ms)) markerRatings.set(ms, markerRatingByNo.get(mrNo) ?? 0)
   renderMarkers()
+  scheduleMarkerNavReload()
 })
 
 window.ipcRenderer.on('scene-editor-marker-rating', (_event, p: { mrNo?: number; rating?: number }) => {
@@ -4469,6 +5095,10 @@ window.ipcRenderer.on('scene-editor-marker-rating', (_event, p: { mrNo?: number;
     if (no !== mrNo) continue
     markerRatings.set(ms, rating)
   }
+  const navMarker = navMarkers.find((m) => m.mr_no === mrNo)
+  if (navMarker) navMarker.rating = rating
+  navStarsKey = ''
+  refreshNavPool()
   renderMarkers()
 })
 
@@ -4484,11 +5114,11 @@ window.ipcRenderer.on('scene-editor-markers-removed', (_event, p: { removedMs: n
   markers = markers.filter((t) => !removed.has(Math.round(t * 1000)))
   renderMarkers()
   scheduleCategoryPlayheadSync(true, true)
+  scheduleMarkerNavReload()
 })
 
 window.addEventListener('beforeunload', () => {
   window.ipcRenderer.send('penijoy-mpv-close')
-  window.ipcRenderer.invoke('penijoy-cancel-scene-proxy', id).catch(() => {})
   void persistEditorStateNow()
   persistPlayerVolumeNow()
 })
@@ -4600,3 +5230,4 @@ if (playOnlyMode) enterPlayOnlyMode()
 updateWindowTitle()
 void bootEngine()
 renderTransportButtons()
+void loadMarkerNav()

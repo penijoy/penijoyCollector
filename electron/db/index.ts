@@ -1,3 +1,4 @@
+import path from 'node:path'
 import Database from 'better-sqlite3'
 
 const SCHEMA = `
@@ -51,6 +52,8 @@ const MIGRATIONS = [
   `ALTER TABLE scene_markers ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0`,
   // v4: flag that the file's .pbf markers have been imported once
   `ALTER TABLE library ADD COLUMN pbf_imported INTEGER NOT NULL DEFAULT 0`,
+  // v5: probed full duration in seconds. 0 = not probed, -1 = probe failed
+  `ALTER TABLE library ADD COLUMN duration_sec INTEGER NOT NULL DEFAULT 0`,
 ]
 
 let db: Database.Database | null = null
@@ -61,6 +64,7 @@ export type LibraryItem = {
   dir_path: string
   file_name: string
   file_size: number
+  duration_sec?: number
   mv_id: string | null
   mv_no: number | null
   status: string
@@ -104,6 +108,7 @@ export function insertLibraryItem(
     INSERT INTO library (file_path, dir_path, file_name, file_size, mv_id, mv_no, status)
     VALUES (?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(file_path) DO UPDATE SET dir_path=excluded.dir_path, file_name=excluded.file_name,
+      duration_sec=CASE WHEN library.file_size != excluded.file_size THEN 0 ELSE library.duration_sec END,
       file_size=excluded.file_size, mv_id=excluded.mv_id,
       mv_no=CASE WHEN status = 'scan_done' THEN mv_no ELSE excluded.mv_no END,
       status=CASE WHEN status = 'scan_done' THEN status ELSE excluded.status END,
@@ -129,6 +134,7 @@ export function batchInsertLibrary(items: BatchItem[]): void {
     INSERT INTO library (file_path, dir_path, file_name, file_size, mv_id, mv_no, status)
     VALUES (?, ?, ?, ?, ?, NULL, ?)
     ON CONFLICT(file_path) DO UPDATE SET dir_path=excluded.dir_path, file_name=excluded.file_name,
+      duration_sec=CASE WHEN library.file_size != excluded.file_size THEN 0 ELSE library.duration_sec END,
       file_size=excluded.file_size, mv_id=excluded.mv_id,
       mv_no=CASE WHEN status = 'scan_done' THEN mv_no ELSE excluded.mv_no END,
       status=CASE WHEN status = 'scan_done' THEN status ELSE excluded.status END,
@@ -141,7 +147,7 @@ export function batchInsertLibrary(items: BatchItem[]): void {
 
 export function getLibraryPage(limit: number, offset: number): LibraryItem[] {
   const stmt = getDb().prepare(`
-    SELECT id, file_path, dir_path, file_name, file_size, mv_id, mv_no, status, scanned_at, synced_at
+    SELECT id, file_path, dir_path, file_name, file_size, duration_sec, mv_id, mv_no, status, scanned_at, synced_at
     FROM library ORDER BY id DESC LIMIT ? OFFSET ?
   `)
   return stmt.all(limit, offset) as LibraryItem[]
@@ -162,7 +168,7 @@ export function searchLibrary(
   const like = `%${term.replace(/\\/g, '\\\\').replace(/%/g, '\\%').replace(/_/g, '\\_')}%`
   const ph = statuses.map(() => '?').join(',')
   const items = getDb().prepare(`
-    SELECT id, file_path, dir_path, file_name, file_size, mv_id, mv_no, status, scanned_at, synced_at
+    SELECT id, file_path, dir_path, file_name, file_size, duration_sec, mv_id, mv_no, status, scanned_at, synced_at
     FROM library
     WHERE (mv_id LIKE ? ESCAPE '\\' OR file_name LIKE ? ESCAPE '\\' OR dir_path LIKE ? ESCAPE '\\')
       AND status IN (${ph})
@@ -227,16 +233,57 @@ export function getLibraryItemById(id: number): LibraryItem | null {
   return (row as LibraryItem) ?? null
 }
 
+/** Stored seconds. 0 = not measured, -1 = probe failed, above 0 = duration. */
+export function getLibraryDurationSec(id: number): number {
+  const row = getDb().prepare('SELECT duration_sec FROM library WHERE id = ?').get(id) as { duration_sec?: number } | undefined
+  return row?.duration_sec ?? 0
+}
+
+export function setLibraryDuration(id: number, durationSec: number): void {
+  getDb().prepare(
+    `UPDATE library SET duration_sec = ?, updated_at = datetime('now') WHERE id = ?`
+  ).run(durationSec, id)
+}
+
+/** The original was swapped for its encode: same row (id), new path, size and duration. */
+export function replaceLibraryFile(id: number, filePath: string, fileSize: number, durationSec: number): void {
+  getDb().prepare(
+    `UPDATE library SET file_path = ?, dir_path = ?, file_name = ?, file_size = ?, duration_sec = ?, updated_at = datetime('now')
+     WHERE id = ?`
+  ).run(filePath, path.dirname(filePath), path.basename(filePath), fileSize, durationSec > 0 ? durationSec : 0, id)
+}
+
+/** Store a playback duration once. Returns false when the row already has one. */
+export function rememberLibraryDuration(id: number, durationSec: number): boolean {
+  const sec = Math.floor(durationSec)
+  if (!Number.isFinite(id) || id <= 0 || !Number.isFinite(sec) || sec <= 0) return false
+  if (getLibraryDurationSec(id) > 0) return false
+  setLibraryDuration(id, sec)
+  return true
+}
+
+export function markLibraryDurationFailed(ids: number[]): void {
+  if (!ids.length) return
+  const stmt = getDb().prepare(
+    `UPDATE library SET duration_sec = -1, updated_at = datetime('now') WHERE id = ?`
+  )
+  getDb().transaction((rows: number[]) => {
+    for (const id of rows) stmt.run(id)
+  })(ids)
+}
+
 export function resetLibraryItemToPending(
   filePath: string,
   data: { dir_path: string; file_name: string; file_size: number; mv_id: string | null }
 ): LibraryItem {
   const status = data.mv_id ? 'scan_pending' : 'no_mv_id'
   const result = getDb().prepare(
-    `UPDATE library SET dir_path=?, file_name=?, file_size=?, mv_id=?, mv_no=NULL,
+    `UPDATE library SET dir_path=?, file_name=?,
+     duration_sec=CASE WHEN file_size != ? THEN 0 ELSE duration_sec END,
+     file_size=?, mv_id=?, mv_no=NULL,
      status=?, synced_at=NULL, updated_at=datetime('now')
      WHERE file_path=?`
-  ).run(data.dir_path, data.file_name, data.file_size, data.mv_id, status, filePath)
+  ).run(data.dir_path, data.file_name, data.file_size, data.file_size, data.mv_id, status, filePath)
 
   if (result.changes === 0) {
     return insertLibraryItem({
@@ -282,7 +329,7 @@ export function getLibraryItemsByMvIds(mvIds: string[]): LibraryItem[] {
   if (!mvIds.length) return []
   const placeholders = mvIds.map(() => '?').join(',')
   return getDb().prepare(
-    `SELECT id, file_path, dir_path, file_name, file_size, mv_id, mv_no, status, scanned_at, synced_at
+    `SELECT id, file_path, dir_path, file_name, file_size, duration_sec, mv_id, mv_no, status, scanned_at, synced_at
      FROM library WHERE mv_id IN (${placeholders})`
   ).all(...mvIds) as LibraryItem[]
 }
